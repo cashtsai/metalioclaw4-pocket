@@ -265,9 +265,11 @@ CardsResult GetCards(const std::string& base, const std::string& token,
                      const std::string& session_id, int tail_count) {
     CardsResult out;
     std::string resp;
+    // prose_limit = 對話卡(user/markdown/approval)配額,步驟卡不佔量 ——
+    // 小螢幕要的正是「完整泡泡 + 步驟卡自己收束」。
     std::string url = base + "/app/v2/sessions/" + session_id +
-                      "/cards?offset=-" + std::to_string(tail_count) +
-                      "&limit=" + std::to_string(tail_count);
+                      "/cards?prose_limit=" + std::to_string(tail_count) +
+                      "&limit=80";
     out.status = AuthedGet(token, url, &resp);
     if (out.status != 200) {
         out.error = out.status < 0 ? ("連不上 " + base) : JsonDetail(resp, out.status);
@@ -296,12 +298,17 @@ CardsResult GetCards(const std::string& base, const std::string& token,
         if (cJSON_IsString(kind)) c.kind = kind->valuestring;
         cJSON* body = cJSON_GetObjectItem(item, "body");
         if (cJSON_IsObject(body)) {
-            cJSON* fb = cJSON_GetObjectItem(body, "fallback_text");
-            if (cJSON_IsString(fb)) c.text = fb->valuestring;
+            // 對話卡取全文(text),步驟卡取摘要(fallback_text)。
+            const bool prose = (c.role == "user") ||
+                               (c.kind == "markdown") || (c.kind == "text");
+            cJSON* tx = cJSON_GetObjectItem(body, prose ? "text" : "fallback_text");
+            if (cJSON_IsString(tx)) c.text = tx->valuestring;
             if (c.text.empty()) {
-                cJSON* tx = cJSON_GetObjectItem(body, "text");
-                if (cJSON_IsString(tx)) c.text = tx->valuestring;
+                cJSON* fb = cJSON_GetObjectItem(body, "fallback_text");
+                if (cJSON_IsString(fb)) c.text = fb->valuestring;
             }
+            cJSON* tool = cJSON_GetObjectItem(body, "tool");
+            if (cJSON_IsString(tool)) c.tool = tool->valuestring;
         }
         if (!c.text.empty()) out.cards.push_back(std::move(c));
     }

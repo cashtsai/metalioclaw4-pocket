@@ -83,7 +83,8 @@ SessionList ListSessions(const std::string& base, const std::string& token);
 struct CardInfo {
     std::string role;  // user|assistant|system
     std::string kind;  // text|markdown|tool_call|tool_result|approval|...
-    std::string text;  // body.fallback_text(bridge 為純文字渲染器準備的摘要)
+    std::string text;  // 對話卡=body.text 全文;其他=fallback_text 摘要
+    std::string tool;  // tool_call/tool_result 的工具名(收束列用)
 };
 
 struct CardsResult {

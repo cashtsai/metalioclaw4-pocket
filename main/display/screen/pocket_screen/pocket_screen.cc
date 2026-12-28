@@ -287,7 +287,7 @@ void RefreshRosterTask(void* arg) {
 
 void RefreshCardsTask(void* arg) {
     auto info = pocket::Load();
-    auto r = pocket::GetCards(info.host, info.token, s_detail_id, 12);
+    auto r = pocket::GetCards(info.host, info.token, s_detail_id, 8);
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
         if (RefreshGenCurrent(arg) && ScreenAlive() && s_view == kViewDetail) {
             if (r.ok) {
@@ -961,6 +961,7 @@ void RebuildSessionList() {
     }
 }
 
+// 泡泡全文保留;工具/思考/附件等步驟卡連續收束成一行。
 void RebuildDetailCards() {
     if (s_list == nullptr) return;
     lv_obj_clean(s_list);
@@ -969,20 +970,77 @@ void RebuildDetailCards() {
         lv_obj_set_width(empty, 656);
         return;
     }
-    for (const auto& c : s_cards) {
-        uint32_t color = kColorHint;
-        std::string prefix;
-        if (c.role == "user") { color = kColorText; prefix = "你:"; }
-        else if (c.role == "assistant" && (c.kind == "markdown" || c.kind == "text")) {
-            color = kColorText;
+
+    auto flush_steps = [&](std::vector<std::string>& tools, int count) {
+        if (count == 0) return;
+        std::string line = "⚙ ";
+        for (size_t i = 0; i < tools.size() && i < 4; ++i) {
+            if (i) line += "·";
+            line += tools[i];
         }
-        std::string text = prefix + c.text;
-        if (text.size() > 400) text = text.substr(0, 400) + "…";
-        lv_obj_t* lbl = MakeLabel(s_list, text.c_str(), &font_puhui_20_4, color);
-        lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+        if (tools.size() > 4) line += "…";
+        if (tools.empty()) line += "操作";
+        line += " ×" + std::to_string(count);
+        lv_obj_t* lbl = MakeLabel(s_list, line.c_str(), &font_puhui_20_4, kColorHint);
+        lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
         lv_obj_set_width(lbl, 656);
+        tools.clear();
+    };
+
+    std::vector<std::string> run_tools;
+    int run_count = 0;
+    for (const auto& c : s_cards) {
+        const bool is_user = (c.role == "user");
+        const bool is_reply = (c.role == "assistant" && c.kind == "markdown");
+        const bool is_approval = (c.kind == "approval");
+        if (is_user || is_reply || is_approval) {
+            flush_steps(run_tools, run_count);
+            run_count = 0;
+            if (is_approval) {
+                lv_obj_t* lbl = MakeLabel(s_list, c.text.c_str(), &font_puhui_20_4, kColorAccent);
+                lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+                lv_obj_set_width(lbl, 656);
+                continue;
+            }
+            // 泡泡:全文保留(僅保底 4000 字防爆)
+            std::string text = c.text;
+            if (text.size() > 4000) text = text.substr(0, 4000) + "\n…(全文請在手機看)";
+            lv_obj_t* bubble = lv_obj_create(s_list);
+            lv_obj_set_width(bubble, 672);
+            lv_obj_set_height(bubble, LV_SIZE_CONTENT);
+            lv_obj_set_style_bg_color(bubble,
+                lv_color_hex(is_user ? 0x28323E : kColorCard), LV_PART_MAIN);
+            lv_obj_set_style_border_width(bubble, 0, LV_PART_MAIN);
+            lv_obj_set_style_radius(bubble, 14, LV_PART_MAIN);
+            lv_obj_set_style_pad_all(bubble, 14, LV_PART_MAIN);
+            lv_obj_remove_flag(bubble, LV_OBJ_FLAG_SCROLLABLE);
+            if (is_user) {
+                lv_obj_t* who = MakeLabel(bubble, "你", &font_puhui_20_4, kColorBlue);
+                lv_obj_align(who, LV_ALIGN_TOP_LEFT, 0, 0);
+            }
+            lv_obj_t* lbl = MakeLabel(bubble, text.c_str(), &font_puhui_20_4, kColorText);
+            lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+            lv_obj_set_width(lbl, 640);
+            lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 0, is_user ? 30 : 0);
+            continue;
+        }
+        // 步驟卡:收束
+        ++run_count;
+        if (!c.tool.empty()) {
+            bool seen = false;
+            for (const auto& n : run_tools) if (n == c.tool) { seen = true; break; }
+            if (!seen) run_tools.push_back(c.tool);
+        } else if (c.kind == "text" && c.role == "assistant") {
+            bool seen = false;
+            for (const auto& n : run_tools) if (n == "思考") { seen = true; break; }
+            if (!seen) run_tools.push_back("思考");
+        } else if (c.kind == "attachment") {
+            bool seen = false;
+            for (const auto& n : run_tools) if (n == "附件") { seen = true; break; }
+            if (!seen) run_tools.push_back("附件");
+        }
     }
-    // 捲到最新
+    flush_steps(run_tools, run_count);
     lv_obj_scroll_to_y(s_list, LV_COORD_MAX, LV_ANIM_OFF);
 }
 
