@@ -4,6 +4,7 @@
 
 #include "cJSON.h"
 #include "esp_log.h"
+#include "mbedtls/base64.h"
 
 #include "board.h"
 
@@ -401,6 +402,81 @@ int InterruptSession(const std::string& base, const std::string& token,
                                 "{}", &resp);
     ESP_LOGI(TAG, "interrupt %s -> %d", session_id.c_str(), status);
     if (status != 200 && err != nullptr) {
+        *err = status < 0 ? ("連不上 " + base) : JsonDetail(resp, status);
+    }
+    return status;
+}
+
+int SendVoiceInput(const std::string& base, const std::string& token,
+                   const std::string& session_id, const uint8_t* wav,
+                   size_t wav_len, bool* queued, std::string* err,
+                   std::string* transcript) {
+    // base64(mbedtls)→ data URI。大塊配置走 malloc(此板大配置落 PSRAM)。
+    size_t b64_need = 0;
+    mbedtls_base64_encode(nullptr, 0, &b64_need, wav, wav_len);
+    std::string body;
+    body.reserve(b64_need + wav_len / 256 + 512);
+    body = "{\"content\":\"\",\"stt_lang\":\"zh-Hant\",\"client_id\":\"claw4v-";
+    char cid[16];
+    snprintf(cid, sizeof(cid), "%08lx", (unsigned long)esp_log_timestamp());
+    body += cid;
+    body += "\",\"attachments\":[{\"kind\":\"audio\",\"filename\":\"voice.wav\","
+            "\"mime\":\"audio/wav\",\"data\":\"data:audio/wav;base64,";
+    {
+        std::string b64(b64_need, '\0');
+        size_t olen = 0;
+        int rc = mbedtls_base64_encode(reinterpret_cast<unsigned char*>(&b64[0]),
+                                       b64.size(), &olen, wav, wav_len);
+        if (rc != 0) {
+            if (err) *err = "base64 失敗";
+            return -1;
+        }
+        b64.resize(olen);
+        body += b64;
+    }
+    body += "\"}]}";
+
+    auto network = Board::GetInstance().GetNetwork();
+    if (network == nullptr) {
+        if (err) *err = "no network";
+        return -1;
+    }
+    auto http = network->CreateHttp(0);
+    if (http == nullptr) {
+        if (err) *err = "create http failed";
+        return -1;
+    }
+    // 轉寫在 bridge 端同步完成才回 ack(iOS 給 180 秒,我們給 120)。
+    http->SetTimeout(120000);
+    http->SetContent(std::move(body));
+    http->SetHeader("Authorization", ("Bearer " + token).c_str());
+    http->SetHeader("Content-Type", "application/json");
+    http->SetHeader("Accept", "application/json");
+    http->SetHeader("Connection", "close");
+    const std::string url = base + "/app/v2/sessions/" + session_id + "/input";
+    ESP_LOGI(TAG, "voice input %s (%u B wav)", session_id.c_str(),
+             static_cast<unsigned>(wav_len));
+    if (!http->Open("POST", url)) {
+        if (err) *err = "連不上 " + base;
+        return -1;
+    }
+    int status = http->GetStatusCode();
+    const std::string resp = http->ReadAll();
+    http->Close();
+    ESP_LOGI(TAG, "voice input -> %d body=%.160s", status, resp.c_str());
+    if (status == 200) {
+        cJSON* root = cJSON_Parse(resp.c_str());
+        if (root != nullptr) {
+            if (queued != nullptr) {
+                *queued = cJSON_IsTrue(cJSON_GetObjectItem(root, "queued"));
+            }
+            if (transcript != nullptr) {
+                cJSON* content = cJSON_GetObjectItem(root, "content");
+                if (cJSON_IsString(content)) *transcript = content->valuestring;
+            }
+            cJSON_Delete(root);
+        }
+    } else if (err != nullptr) {
         *err = status < 0 ? ("連不上 " + base) : JsonDetail(resp, status);
     }
     return status;

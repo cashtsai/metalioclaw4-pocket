@@ -6,9 +6,17 @@
 
 #include "esp_log.h"
 #include "esp_lv_adapter.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include <cstring>
+
+#include "esp_heap_caps.h"
+
+#include "application.h"
+#include "audio_codec.h"
+#include "audio_service.h"
 #include "home_screen/home_screen.h"
 #include "pocket/pocket_client.h"
 #include "pocket/pocket_store.h"
@@ -43,7 +51,13 @@ lv_obj_t* s_input_overlay = nullptr;  // 接力自由輸入浮層
 lv_timer_t* s_poll_timer = nullptr;   // 10 秒自動收斂
 
 View s_view = kViewApprovals;
-std::atomic<bool> s_worker_running{false};
+// 動作(配對/核准/送話/喊停)一次一個;刷新用「代數+60 秒接管」:
+// 卡死的刷新 worker 不准鎖住整台機 —— 新刷新直接接管,舊 worker 的結果
+// 以代數判定為過期丟棄。
+std::atomic<bool> s_action_busy{false};
+std::atomic<uint32_t> s_refresh_gen{0};
+std::atomic<bool> s_refresh_busy{false};
+std::atomic<int64_t> s_refresh_started_us{0};
 std::string s_code_for_worker;
 std::vector<pocket::Approval> s_approvals;    // 只在 LVGL 鎖內讀寫
 std::vector<pocket::SessionInfo> s_sessions;  // 同上
@@ -53,6 +67,8 @@ std::string s_decide_key;
 std::string s_detail_id;      // 進入接力面的 session
 std::string s_detail_title;
 std::string s_input_content;  // 待送出的接力指令
+std::atomic<bool> s_rec_stop{false};    // 放開按鍵 → 停止錄音
+std::atomic<bool> s_rec_active{false};  // 錄音/上傳進行中
 
 void BuildBody();
 void RebuildApprovalCards();
@@ -160,7 +176,7 @@ void PairWorkerTask(void*) {
                     if (ScreenAlive()) BuildBody();
                     esp_lv_adapter_unlock();
                 }
-                s_worker_running = false;
+                s_action_busy = false;
                 vTaskDelete(nullptr);
                 return;
             }
@@ -175,12 +191,12 @@ void PairWorkerTask(void*) {
         if (ScreenAlive()) SetPairButtonEnabled(true);
         esp_lv_adapter_unlock();
     }
-    s_worker_running = false;
+    s_action_busy = false;
     vTaskDelete(nullptr);
 }
 
 void OnPairClicked(lv_event_t*) {
-    if (s_worker_running || s_ta == nullptr) return;
+    if (s_action_busy || s_ta == nullptr) return;
     std::string code = lv_textarea_get_text(s_ta);
     while (!code.empty() && (code.front() == ' ' || code.front() == '\n')) code.erase(code.begin());
     while (!code.empty() && (code.back() == ' ' || code.back() == '\n')) code.pop_back();
@@ -190,12 +206,12 @@ void OnPairClicked(lv_event_t*) {
         return;
     }
     s_code_for_worker = code;
-    s_worker_running = true;
+    s_action_busy = true;
     SetPairButtonEnabled(false);
     lv_label_set_text(s_status, "配对中…");
     lv_obj_set_style_text_color(s_status, lv_color_hex(kColorHint), LV_PART_MAIN);
     if (xTaskCreate(PairWorkerTask, "pocket_pair", 16384, nullptr, 5, nullptr) != pdPASS) {
-        s_worker_running = false;
+        s_action_busy = false;
         SetPairButtonEnabled(true);
         lv_label_set_text(s_status, "系统忙,稍后再试");
     }
@@ -204,11 +220,19 @@ void OnPairClicked(lv_event_t*) {
 // ---------------------------------------------------------------------------
 // 刷新 worker(依視圖分流)
 // ---------------------------------------------------------------------------
-void RefreshApprovalsTask(void*) {
+bool RefreshGenCurrent(void* arg) {
+    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg)) == s_refresh_gen.load();
+}
+
+void FinishRefresh(void* arg) {
+    if (RefreshGenCurrent(arg)) s_refresh_busy = false;
+}
+
+void RefreshApprovalsTask(void* arg) {
     auto info = pocket::Load();
     auto r = pocket::ListPendingApprovals(info.host, info.token);
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
-        if (ScreenAlive() && s_view == kViewApprovals) {
+        if (RefreshGenCurrent(arg) && ScreenAlive() && s_view == kViewApprovals) {
             if (r.ok) {
                 s_approvals = std::move(r.items);
                 RebuildApprovalCards();
@@ -229,15 +253,15 @@ void RefreshApprovalsTask(void*) {
         }
         esp_lv_adapter_unlock();
     }
-    s_worker_running = false;
+    FinishRefresh(arg);
     vTaskDelete(nullptr);
 }
 
-void RefreshRosterTask(void*) {
+void RefreshRosterTask(void* arg) {
     auto info = pocket::Load();
     auto r = pocket::ListSessions(info.host, info.token);
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
-        if (ScreenAlive() && s_view == kViewSessions) {
+        if (RefreshGenCurrent(arg) && ScreenAlive() && s_view == kViewSessions) {
             if (r.ok) {
                 s_sessions = std::move(r.items);
                 RebuildSessionList();
@@ -253,15 +277,15 @@ void RefreshRosterTask(void*) {
         }
         esp_lv_adapter_unlock();
     }
-    s_worker_running = false;
+    FinishRefresh(arg);
     vTaskDelete(nullptr);
 }
 
-void RefreshCardsTask(void*) {
+void RefreshCardsTask(void* arg) {
     auto info = pocket::Load();
     auto r = pocket::GetCards(info.host, info.token, s_detail_id, 12);
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
-        if (ScreenAlive() && s_view == kViewDetail) {
+        if (RefreshGenCurrent(arg) && ScreenAlive() && s_view == kViewDetail) {
             if (r.ok) {
                 s_cards = std::move(r.cards);
                 RebuildDetailCards();
@@ -282,18 +306,27 @@ void RefreshCardsTask(void*) {
         }
         esp_lv_adapter_unlock();
     }
-    s_worker_running = false;
+    FinishRefresh(arg);
     vTaskDelete(nullptr);
 }
 
 void StartRefresh() {
-    if (s_worker_running) return;
-    s_worker_running = true;
+    int64_t now = esp_timer_get_time();
+    if (s_refresh_busy &&
+        (now - s_refresh_started_us.load()) < 60LL * 1000 * 1000) {
+        return;  // 有刷新在跑且未超時
+    }
+    // 空閒,或上一個 worker 卡死超過 60 秒 → 接管(舊結果以代數作廢)。
+    uint32_t gen = s_refresh_gen.fetch_add(1) + 1;
+    s_refresh_busy = true;
+    s_refresh_started_us = now;
     TaskFunction_t fn = RefreshApprovalsTask;
     if (s_view == kViewSessions) fn = RefreshRosterTask;
     else if (s_view == kViewDetail) fn = RefreshCardsTask;
-    if (xTaskCreate(fn, "pocket_refresh", 16384, nullptr, 5, nullptr) != pdPASS) {
-        s_worker_running = false;
+    if (xTaskCreate(fn, "pocket_refresh", 16384,
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(gen)), 5,
+                    nullptr) != pdPASS) {
+        s_refresh_busy = false;
     }
 }
 
@@ -326,33 +359,26 @@ void DecideWorkerTask(void*) {
     } else {
         PostStatus("决定失败:" + err, kColorErr);
     }
-    auto r = pocket::ListPendingApprovals(info.host, info.token);
-    if (esp_lv_adapter_lock(-1) == ESP_OK) {
-        if (ScreenAlive() && s_view == kViewApprovals && r.ok) {
-            s_approvals = std::move(r.items);
-            RebuildApprovalCards();
-        }
-        esp_lv_adapter_unlock();
-    }
-    s_worker_running = false;
+    s_action_busy = false;
+    StartRefresh();
     vTaskDelete(nullptr);
 }
 
 void OnOptionClicked(lv_event_t* e) {
-    if (s_worker_running) return;
+    if (s_action_busy) return;
     uintptr_t packed = reinterpret_cast<uintptr_t>(lv_event_get_user_data(e));
     size_t ai = packed >> 8;
     size_t oi = packed & 0xFF;
     if (ai >= s_approvals.size() || oi >= s_approvals[ai].options.size()) return;
     s_decide_id = s_approvals[ai].id;
     s_decide_key = s_approvals[ai].options[oi].key;
-    s_worker_running = true;
+    s_action_busy = true;
     if (s_status != nullptr) {
         lv_label_set_text(s_status, "送出决定…");
         lv_obj_set_style_text_color(s_status, lv_color_hex(kColorHint), LV_PART_MAIN);
     }
     if (xTaskCreate(DecideWorkerTask, "pocket_decide", 16384, nullptr, 5, nullptr) != pdPASS) {
-        s_worker_running = false;
+        s_action_busy = false;
     }
 }
 
@@ -371,30 +397,23 @@ void SendInputTask(void*) {
     } else {
         PostStatus("送出失败:" + err, kColorErr);
     }
-    // 送完小等一拍再拉卡片,讓回覆有機會進流。
+    // 送完小等一拍再刷新,讓回覆有機會進流。
+    s_action_busy = false;
     vTaskDelay(pdMS_TO_TICKS(1200));
-    auto r = pocket::GetCards(info.host, info.token, s_detail_id, 12);
-    if (esp_lv_adapter_lock(-1) == ESP_OK) {
-        if (ScreenAlive() && s_view == kViewDetail && r.ok) {
-            s_cards = std::move(r.cards);
-            RebuildDetailCards();
-        }
-        esp_lv_adapter_unlock();
-    }
-    s_worker_running = false;
+    StartRefresh();
     vTaskDelete(nullptr);
 }
 
 void StartSendInput(const std::string& content) {
-    if (s_worker_running || content.empty()) return;
+    if (s_action_busy || content.empty()) return;
     s_input_content = content;
-    s_worker_running = true;
+    s_action_busy = true;
     if (s_status != nullptr) {
         lv_label_set_text(s_status, "送出中…");
         lv_obj_set_style_text_color(s_status, lv_color_hex(kColorHint), LV_PART_MAIN);
     }
     if (xTaskCreate(SendInputTask, "pocket_send", 16384, nullptr, 5, nullptr) != pdPASS) {
-        s_worker_running = false;
+        s_action_busy = false;
     }
 }
 
@@ -409,17 +428,147 @@ void InterruptTask(void*) {
     } else {
         PostStatus("喊停失败:" + err, kColorErr);
     }
-    s_worker_running = false;
+    s_action_busy = false;
     vTaskDelete(nullptr);
 }
 
 void OnInterruptClicked(lv_event_t*) {
-    if (s_worker_running) return;
-    s_worker_running = true;
+    if (s_action_busy) return;
+    s_action_busy = true;
     if (xTaskCreate(InterruptTask, "pocket_stop", 16384, nullptr, 5, nullptr) != pdPASS) {
-        s_worker_running = false;
+        s_action_busy = false;
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// 語音訊息:按住說話 → 16kHz WAV → data URI 附件 → /input(bridge 轉寫)
+// ---------------------------------------------------------------------------
+void FillWavHeader(uint8_t* hdr, uint32_t data_bytes) {
+    const uint32_t rate = 16000;
+    auto put32 = [](uint8_t* p, uint32_t v) {
+        p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF;
+        p[2] = (v >> 16) & 0xFF; p[3] = (v >> 24) & 0xFF;
+    };
+    auto put16 = [](uint8_t* p, uint16_t v) {
+        p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF;
+    };
+    memcpy(hdr + 0, "RIFF", 4);
+    put32(hdr + 4, 36 + data_bytes);
+    memcpy(hdr + 8, "WAVE", 4);
+    memcpy(hdr + 12, "fmt ", 4);
+    put32(hdr + 16, 16);
+    put16(hdr + 20, 1);
+    put16(hdr + 22, 1);
+    put32(hdr + 24, rate);
+    put32(hdr + 28, rate * 2);
+    put16(hdr + 32, 2);
+    put16(hdr + 34, 16);
+    memcpy(hdr + 36, "data", 4);
+    put32(hdr + 40, data_bytes);
+}
+
+void VoiceWorkerTask(void*) {
+    auto& app = Application::GetInstance();
+    auto& as = app.GetAudioService();
+    bool wake_disabled_by_us = false;
+    if (as.IsWakeWordRunning()) {
+        as.EnableWakeWordDetection(false);
+        wake_disabled_by_us = true;
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+
+    constexpr int kRate = 16000;
+    constexpr int kFrame = kRate * 60 / 1000;
+    constexpr int kMaxSec = 30;
+    constexpr size_t kPcmMax = static_cast<size_t>(kRate) * 2 * kMaxSec;
+    uint8_t* buf = static_cast<uint8_t*>(
+        heap_caps_malloc(kPcmMax + 44, MALLOC_CAP_SPIRAM));
+    if (buf == nullptr) {
+        PostStatus("内存不足", kColorErr);
+        if (wake_disabled_by_us && app.IsVoiceUiActive()) as.EnableWakeWordDetection(true);
+        s_rec_active = false;
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    size_t written = 44;  // 預留 WAV 頭
+    std::vector<int16_t> frame;
+    const int64_t start_us = esp_timer_get_time();
+    while (!s_rec_stop.load()) {
+        if (!as.ReadAudioData(frame, kRate, kFrame)) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+        AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+        if (codec != nullptr && codec->input_channels() == 2) {
+            // mic+參考 交錯,只留左聲道
+            size_t n = frame.size() / 2;
+            for (size_t i = 0; i < n; ++i) frame[i] = frame[2 * i];
+            frame.resize(n);
+        }
+        const size_t bytes = frame.size() * sizeof(int16_t);
+        if (written + bytes > kPcmMax + 44) break;
+        memcpy(buf + written, frame.data(), bytes);
+        written += bytes;
+        if ((esp_timer_get_time() - start_us) / 1000000 >= kMaxSec) break;
+    }
+    const int dur_ms = static_cast<int>((esp_timer_get_time() - start_us) / 1000);
+    if (wake_disabled_by_us && app.IsVoiceUiActive()) {
+        as.EnableWakeWordDetection(true);
+    }
+
+    const size_t pcm = written - 44;
+    if (dur_ms < 400 || pcm < 2048) {
+        PostStatus("录音太短,再试一次", kColorHint);
+        heap_caps_free(buf);
+        s_rec_active = false;
+        vTaskDelete(nullptr);
+        return;
+    }
+    FillWavHeader(buf, static_cast<uint32_t>(pcm));
+
+    char hint[64];
+    snprintf(hint, sizeof(hint), "辨识中… (%.1fs)", dur_ms / 1000.0f);
+    PostStatus(hint, kColorHint);
+
+    auto info = pocket::Load();
+    bool queued = false;
+    std::string err, transcript;
+    int st = pocket::SendVoiceInput(info.host, info.token, s_detail_id,
+                                    buf, written, &queued, &err, &transcript);
+    heap_caps_free(buf);
+    if (st == 200) {
+        if (!transcript.empty()) {
+            if (transcript.size() > 60) transcript = transcript.substr(0, 60) + "…";
+            PostStatus("已送出:" + transcript, kColorOk);
+        } else {
+            PostStatus(queued ? "已排队(对方忙)" : "已送出 ✓", kColorOk);
+        }
+    } else {
+        PostStatus("语音失败:" + err, kColorErr);
+    }
+    s_rec_active = false;
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    StartRefresh();
+    vTaskDelete(nullptr);
+}
+
+void OnTalkPressed(lv_event_t*) {
+    if (s_rec_active) return;
+    s_rec_active = true;
+    s_rec_stop = false;
+    if (s_status != nullptr) {
+        lv_label_set_text(s_status, "正在录音…松开送出");
+        lv_obj_set_style_text_color(s_status, lv_color_hex(kColorAccent), LV_PART_MAIN);
+    }
+    if (xTaskCreate(VoiceWorkerTask, "pocket_voice", 16384, nullptr, 5, nullptr) != pdPASS) {
+        s_rec_active = false;
+        if (s_status != nullptr) lv_label_set_text(s_status, "系统忙");
+    }
+}
+
+void OnTalkReleased(lv_event_t*) { s_rec_stop = true; }
 
 // 快捷指令鍵(user_data = 要送的字串常量)
 void OnQuickSendClicked(lv_event_t* e) {
@@ -523,7 +672,7 @@ void OnTabSessionsClicked(lv_event_t*) { SwitchView(kViewSessions); }
 void OnBackToSessionsClicked(lv_event_t*) { SwitchView(kViewSessions); }
 
 void OnUnpairClicked(lv_event_t*) {
-    if (s_worker_running) return;
+    if (s_action_busy) return;
     pocket::Clear();
     s_view = kViewApprovals;
     BuildBody();
@@ -587,17 +736,27 @@ void BuildDetailView(lv_obj_t* parent) {
 
     s_list = MakeListContainer(parent, 92, 376);
 
-    // 快捷指令列
+    // 底列:按住說話(主)+ 继续 + 打字
+    lv_obj_t* talk_btn = lv_button_create(parent);
+    lv_obj_set_size(talk_btn, 330, 64);
+    lv_obj_align(talk_btn, LV_ALIGN_BOTTOM_LEFT, 24, -4);
+    lv_obj_set_style_bg_color(talk_btn, lv_color_hex(kColorAccent), LV_PART_MAIN);
+    lv_obj_set_style_radius(talk_btn, 14, LV_PART_MAIN);
+    lv_obj_t* talk_lbl = lv_label_create(talk_btn);
+    lv_label_set_text(talk_lbl, "按住说话");
+    lv_obj_set_style_text_font(talk_lbl, &font_puhui_20_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(talk_lbl, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+    lv_obj_center(talk_lbl);
+    lv_obj_add_event_cb(talk_btn, OnTalkPressed, LV_EVENT_PRESSED, nullptr);
+    lv_obj_add_event_cb(talk_btn, OnTalkReleased, LV_EVENT_RELEASED, nullptr);
+    lv_obj_add_event_cb(talk_btn, OnTalkReleased, LV_EVENT_PRESS_LOST, nullptr);
+
     static const char* kQuickGo = "繼續";
-    static const char* kQuickOk = "可以,照做";
-    lv_obj_t* go_btn = MakeButton(parent, "继续", OnQuickSendClicked, kColorBlue, 150, 56,
+    lv_obj_t* go_btn = MakeButton(parent, "继续", OnQuickSendClicked, kColorBlue, 140, 64,
                                   const_cast<char*>(kQuickGo));
-    lv_obj_align(go_btn, LV_ALIGN_BOTTOM_LEFT, 24, -6);
-    lv_obj_t* ok_btn = MakeButton(parent, "可以,照做", OnQuickSendClicked, kColorBtn, 190, 56,
-                                  const_cast<char*>(kQuickOk));
-    lv_obj_align(ok_btn, LV_ALIGN_BOTTOM_LEFT, 186, -6);
-    lv_obj_t* type_btn = MakeButton(parent, "打字", OnTypeClicked, kColorBtn, 130, 56);
-    lv_obj_align(type_btn, LV_ALIGN_BOTTOM_RIGHT, -24, -6);
+    lv_obj_align(go_btn, LV_ALIGN_BOTTOM_LEFT, 370, -4);
+    lv_obj_t* type_btn = MakeButton(parent, "打字", OnTypeClicked, kColorBtn, 150, 64);
+    lv_obj_align(type_btn, LV_ALIGN_BOTTOM_RIGHT, -24, -4);
 
     RebuildDetailCards();
 }

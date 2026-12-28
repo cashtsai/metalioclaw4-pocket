@@ -109,4 +109,12 @@ int SendInput(const std::string& base, const std::string& token,
 int InterruptSession(const std::string& base, const std::string& token,
                      const std::string& session_id, std::string* err);
 
+// 語音訊息:WAV 以 data URI 附件走同一個 input 端點,bridge 端同步轉寫
+// (stt_lang=zh-Hant 繁中偏置),文字折進 user turn。transcript 僅
+// persona ack 會帶(content 欄),cc2/codex 沒有 → 留空。
+int SendVoiceInput(const std::string& base, const std::string& token,
+                   const std::string& session_id, const uint8_t* wav,
+                   size_t wav_len, bool* queued, std::string* err,
+                   std::string* transcript);
+
 }  // namespace pocket
