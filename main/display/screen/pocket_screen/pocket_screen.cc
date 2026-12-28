@@ -16,6 +16,8 @@
 #include "esp_heap_caps.h"
 
 #include "application.h"
+#include "ota.h"
+#include "settings.h"
 #include "audio_codec.h"
 #include "audio_service.h"
 #include "home_screen/home_screen.h"
@@ -699,6 +701,36 @@ void OnSessionClicked(lv_event_t* e) {
     SwitchView(kViewDetail);
 }
 
+// OTA:從區網/任意 http(s) 位址拉新韌體(UpgradeFirmware 自帶進度畫面,
+// 成功自動重啟)。URL 存 NVS pocket/ota_url,預設此 Mac 的開發伺服器。
+void OtaWorkerTask(void*) {
+    std::string url;
+    {
+        Settings s("pocket");
+        url = s.GetString("ota_url", "http://192.168.66.30:8070/xiaozhi.bin");
+    }
+    ESP_LOGI(TAG, "manual OTA from %s", url.c_str());
+    Ota ota;
+    bool ok = Application::GetInstance().UpgradeFirmware(ota, url);
+    if (!ok) {
+        PostStatus("OTA 失败,维持当前版本", kColorErr);
+    }
+    s_action_busy = false;
+    vTaskDelete(nullptr);
+}
+
+void OnOtaClicked(lv_event_t*) {
+    if (s_action_busy || s_rec_active) return;
+    s_action_busy = true;
+    if (s_status != nullptr) {
+        lv_label_set_text(s_status, "开始 OTA 更新…");
+        lv_obj_set_style_text_color(s_status, lv_color_hex(kColorHint), LV_PART_MAIN);
+    }
+    if (xTaskCreate(OtaWorkerTask, "pocket_ota", 24576, nullptr, 5, nullptr) != pdPASS) {
+        s_action_busy = false;
+    }
+}
+
 void BuildApprovalsView(lv_obj_t* parent) {
     s_status = MakeLabel(parent, "加载中…", &font_puhui_20_4, kColorHint);
     lv_obj_align(s_status, LV_ALIGN_TOP_LEFT, 32, 4);
@@ -709,6 +741,9 @@ void BuildApprovalsView(lv_obj_t* parent) {
     lv_obj_align(refresh_btn, LV_ALIGN_TOP_RIGHT, -24, -6);
 
     s_list = MakeListContainer(parent, 52, 440);
+
+    lv_obj_t* ota_btn = MakeButton(parent, "更新固件", OnOtaClicked, kColorBtn, 160, 48);
+    lv_obj_align(ota_btn, LV_ALIGN_BOTTOM_LEFT, 24, -2);
 
     lv_obj_t* unpair_btn = MakeButton(parent, "解除配对", OnUnpairClicked, 0x55343B, 160, 48);
     lv_obj_align(unpair_btn, LV_ALIGN_BOTTOM_RIGHT, -24, -2);
