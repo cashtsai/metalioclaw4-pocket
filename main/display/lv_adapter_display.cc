@@ -17,6 +17,7 @@
 #include "screen/chat_screen/chat_screen.h"
 #include "screen/digital_people_screen/digital_people_screen.h"
 #include "screen/home_screen/home_screen.h"
+#include "screen/pocket_screen/pocket_screen.h"
 
 #include "application.h"
 
@@ -170,7 +171,13 @@ void LVAdapterDisplay::SetupUI() {
             lv_obj_t* old_scr = lv_screen_active();
 
             if (esp_lv_adapter_lock(-1) == ESP_OK) {
+#if CONFIG_POCKET_DEDICATED_MODE
+                // Pocket 專用機:開機直接進核准面;原桌面右滑可達(管理區)。
+                lv_obj_t* home_scr = PocketScreen::Create();
+                screen_attach_lifecycle(home_scr, PocketScreen::LifecycleCallback);
+#else
                 lv_obj_t* home_scr = HomeScreen::Create();
+#endif
                 lv_screen_load(home_scr);
                 if (old_scr != NULL && old_scr != home_scr) {
                     lv_obj_delete(old_scr);

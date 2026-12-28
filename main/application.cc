@@ -538,13 +538,23 @@ void Application::Start() {
 
     // Check for new firmware version or get the MQTT broker address
     // Ota ota;
+#if CONFIG_POCKET_DEDICATED_MODE
+    // Pocket 專用機:不打 xiaozhi 雲(不激活、不查版本)。OTA 走 Pocket 線。
+    ESP_LOGI(TAG, "Pocket dedicated mode: skip xiaozhi activation/version check");
+#else
     CheckNewVersion(ota);
+#endif
     //加载唤醒词模型
     GetAudioService().SetModelsList(esp_srmodel_init("model"));
     GetAudioService().EnableWakeWordDetection(false);
     // 模型就绪后再同步打断(AEC)偏好，避免处理器尚未初始化
     ApplyInterruptPreferenceFromNvs();
 
+#if CONFIG_POCKET_DEDICATED_MODE
+    // Pocket 專用機:不起 xiaozhi 協議(MQTT/WS)。protocol_ 保持 null,
+    // 所有使用點都有 null-guard 或只在協議回呼內觸發。
+    bool protocol_started = false;
+#else
     // Initialize the protocol
     display->SetStatus(Lang::Strings::LOADING_PROTOCOL);
 
@@ -680,6 +690,7 @@ void Application::Start() {
         }
     });
     bool protocol_started = protocol_->Start();
+#endif  // CONFIG_POCKET_DEDICATED_MODE
 
     SystemInfo::PrintHeapStats();
     // 启动流水线完成（联网/OTA/激活/协议）后才标记就绪；勿把 starting 或中途 Idle 当已激活

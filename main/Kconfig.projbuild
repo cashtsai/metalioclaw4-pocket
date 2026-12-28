@@ -111,6 +111,15 @@ config BOARD_TYPE_METALIO_CLAW_4
     default y
     depends on IDF_TARGET_ESP32P4
 
+config POCKET_DEDICATED_MODE
+    bool "Pocket dedicated device mode"
+    default y
+    help
+        Boot straight into the Pocket approval screen as the home screen
+        and skip the xiaozhi cloud (activation / MQTT / WebSocket protocol).
+        The original launcher stays reachable via swipe-back as an admin
+        area (WiFi config, camera, system info).
+
 choice DISPLAY_STYLE
     prompt "Select display style"
     default USE_DEFAULT_MESSAGE_STYLE

@@ -37,6 +37,7 @@
 #include "radio_screen/radio_screen.h"
 #include "recording_screen/recording_screen.h"
 #include "openclaw_screen/openclaw_screen.h"
+#include "pocket_screen/pocket_screen.h"
 #include "ai_image_gen_screen/ai_image_gen_screen.h"
 #include "translate_screen/translate_screen.h"
 #include "secondary_screen/secondary_screen.h"
@@ -284,6 +285,11 @@ void magnet_lifecycle_cb(screen_lifecycle_event_t event) {
 void openclaw_lifecycle_cb(screen_lifecycle_event_t event) {
     PwrKey_OnScreenLifecycle("openclaw", event);
     OpenClawScreen::LifecycleCallback(event);
+}
+
+void pocket_lifecycle_cb(screen_lifecycle_event_t event) {
+    PwrKey_OnScreenLifecycle("pocket", event);
+    PocketScreen::LifecycleCallback(event);
 }
 
 void ai_image_gen_lifecycle_cb(screen_lifecycle_event_t event) {
@@ -575,6 +581,16 @@ void LaunchOpenClaw(screen_lifecycle_cb_t lifecycle_cb) {
     }
 }
 
+void LaunchPocket(screen_lifecycle_cb_t lifecycle_cb) {
+    lv_obj_t* old_scr = lv_screen_active();
+    lv_obj_t* app = PocketScreen::Create();
+    screen_attach_lifecycle(app, lifecycle_cb);
+    lv_screen_load(app);
+    if (old_scr != nullptr && old_scr != app) {
+        lv_obj_delete_async(old_scr);
+    }
+}
+
 void LaunchAiImageGen(screen_lifecycle_cb_t lifecycle_cb) {
     lv_obj_t* old_scr = lv_screen_active();
     lv_obj_t* app = AiImageGenScreen::Create();
@@ -816,6 +832,7 @@ constexpr AppEntry kApps[] = {
     {"music",          "音乐",     LaunchMusic,         music_lifecycle_cb,         false},
     {"calendar",       "日历",     LaunchCalendar,      calendar_lifecycle_cb,      false},
     {"openclaw",       "OpenClaw", LaunchOpenClaw,      openclaw_lifecycle_cb,      true},
+    {"pocket",         "Pocket",   LaunchPocket,        pocket_lifecycle_cb,        true},
     {"espclaw",        "ESPClaw",  LaunchEspClaw,       nullptr,                    false},
     {"camera",         "相机",     LaunchCamera,        camera_lifecycle_cb,        false},
     {"gps",            "定位",     LaunchGps,           gps_lifecycle_cb,           true},
