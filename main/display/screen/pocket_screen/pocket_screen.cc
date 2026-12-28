@@ -1,6 +1,7 @@
 #include "pocket_screen.h"
 
 #include <atomic>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -69,6 +70,9 @@ std::string s_detail_title;
 std::string s_input_content;  // 待送出的接力指令
 std::atomic<bool> s_rec_stop{false};    // 放開按鍵 → 停止錄音
 std::atomic<bool> s_rec_active{false};  // 錄音/上傳進行中
+// provider 分組收合狀態(跨重繪保留;預設只展開 Claude Code)
+std::map<std::string, bool> s_group_open = {{"cc2", true}};
+std::vector<std::string> s_group_keys;  // header 按鈕 user_data 用
 
 void BuildBody();
 void RebuildApprovalCards();
@@ -678,6 +682,14 @@ void OnUnpairClicked(lv_event_t*) {
     BuildBody();
 }
 
+void OnGroupToggled(lv_event_t* e) {
+    uintptr_t gi = reinterpret_cast<uintptr_t>(lv_event_get_user_data(e));
+    if (gi >= s_group_keys.size()) return;
+    const std::string& key = s_group_keys[gi];
+    s_group_open[key] = !s_group_open[key];
+    RebuildSessionList();
+}
+
 void OnSessionClicked(lv_event_t* e) {
     uintptr_t idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(e));
     if (idx >= s_sessions.size()) return;
@@ -845,54 +857,106 @@ void RebuildSessionList() {
         lv_obj_set_width(empty, 656);
         return;
     }
-    for (size_t i = 0; i < s_sessions.size() && i < 30; ++i) {
-        const auto& s = s_sessions[i];
-        lv_obj_t* card = lv_obj_create(s_list);
-        lv_obj_set_width(card, 672);
-        lv_obj_set_height(card, LV_SIZE_CONTENT);
-        lv_obj_set_style_bg_color(card, lv_color_hex(kColorCard), LV_PART_MAIN);
-        lv_obj_set_style_border_width(card, 0, LV_PART_MAIN);
-        lv_obj_set_style_radius(card, 14, LV_PART_MAIN);
-        lv_obj_set_style_pad_all(card, 14, LV_PART_MAIN);
-        lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
-        lv_obj_set_style_pad_row(card, 6, LV_PART_MAIN);
-        lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(card, OnSessionClicked, LV_EVENT_CLICKED,
-                            reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
 
-        uint32_t act_color = kColorHint;
-        const char* act_label = "休眠";
-        ActivityStyle(s.activity, &act_color, &act_label);
+    // provider → 顯示名與順序(Claude Code 永遠最前)
+    struct GroupDef { const char* key; const char* name; };
+    static const GroupDef kGroups[] = {
+        {"cc2", "Claude Code"}, {"codex", "Codex"}, {"hermes", "人格"},
+        {"openclaw", "OpenClaw"},
+    };
 
-        // 標題列:狀態點 + 名稱 + 狀態字
-        lv_obj_t* head = lv_obj_create(card);
-        lv_obj_set_width(head, 640);
-        lv_obj_set_height(head, LV_SIZE_CONTENT);
-        lv_obj_set_style_bg_opa(head, LV_OPA_TRANSP, LV_PART_MAIN);
-        lv_obj_set_style_border_width(head, 0, LV_PART_MAIN);
-        lv_obj_set_style_pad_all(head, 0, LV_PART_MAIN);
-        lv_obj_remove_flag(head, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_remove_flag(head, LV_OBJ_FLAG_CLICKABLE);
+    // 先按已知順序,再把沒列到的 provider 附在後面
+    std::vector<std::string> order;
+    std::vector<std::string> names;
+    for (const auto& g : kGroups) { order.push_back(g.key); names.push_back(g.name); }
+    for (const auto& s : s_sessions) {
+        bool known = false;
+        for (const auto& o : order) if (o == s.provider) { known = true; break; }
+        if (!known) { order.push_back(s.provider); names.push_back(s.provider); }
+    }
 
-        lv_obj_t* name = MakeLabel(head, s.title.empty() ? s.id.c_str() : s.title.c_str(),
-                                   &font_puhui_20_4, kColorText);
-        lv_obj_align(name, LV_ALIGN_TOP_LEFT, 0, 0);
-        lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(name, 500);
-        lv_obj_remove_flag(name, LV_OBJ_FLAG_CLICKABLE);
+    s_group_keys = order;
+    for (size_t gi = 0; gi < order.size(); ++gi) {
+        const std::string& prov = order[gi];
+        // 收集該組 session 的索引
+        std::vector<size_t> idx;
+        size_t needs = 0;
+        for (size_t i = 0; i < s_sessions.size(); ++i) {
+            if (s_sessions[i].provider == prov) {
+                idx.push_back(i);
+                if (s_sessions[i].activity == "needs_input") ++needs;
+            }
+        }
+        if (idx.empty()) continue;
+        bool open = s_group_open.count(prov) ? s_group_open[prov] : false;
 
-        lv_obj_t* act = MakeLabel(head, act_label, &font_puhui_20_4, act_color);
-        lv_obj_align(act, LV_ALIGN_TOP_RIGHT, 0, 0);
-        lv_obj_remove_flag(act, LV_OBJ_FLAG_CLICKABLE);
+        // 組頭(可點收合)
+        lv_obj_t* head = lv_button_create(s_list);
+        lv_obj_set_size(head, 672, 54);
+        lv_obj_set_style_bg_color(head, lv_color_hex(0x1F1F27), LV_PART_MAIN);
+        lv_obj_set_style_radius(head, 12, LV_PART_MAIN);
+        lv_obj_set_style_pad_hor(head, 18, LV_PART_MAIN);
+        lv_obj_add_event_cb(head, OnGroupToggled, LV_EVENT_CLICKED,
+                            reinterpret_cast<void*>(static_cast<uintptr_t>(gi)));
+        std::string title = std::string(open ? "▼ " : "▶ ") + names[gi] +
+                            "(" + std::to_string(idx.size()) + ")";
+        lv_obj_t* hl = MakeLabel(head, title.c_str(), &font_puhui_20_4, kColorText);
+        lv_obj_align(hl, LV_ALIGN_LEFT_MID, 0, 0);
+        lv_obj_remove_flag(hl, LV_OBJ_FLAG_CLICKABLE);
+        if (needs > 0) {
+            std::string badge = std::to_string(needs) + " 等你回";
+            lv_obj_t* bl = MakeLabel(head, badge.c_str(), &font_puhui_20_4, kColorAccent);
+            lv_obj_align(bl, LV_ALIGN_RIGHT_MID, 0, 0);
+            lv_obj_remove_flag(bl, LV_OBJ_FLAG_CLICKABLE);
+        }
+        if (!open) continue;
 
-        std::string sub = s.provider;
-        if (!s.summary.empty()) sub += (sub.empty() ? "" : " · ") + s.summary;
-        if (!sub.empty()) {
-            lv_obj_t* sum = MakeLabel(card, sub.c_str(), &font_puhui_20_4, kColorHint);
-            lv_label_set_long_mode(sum, LV_LABEL_LONG_DOT);
-            lv_obj_set_width(sum, 640);
-            lv_obj_remove_flag(sum, LV_OBJ_FLAG_CLICKABLE);
+        for (size_t i : idx) {
+            const auto& s = s_sessions[i];
+            lv_obj_t* card = lv_obj_create(s_list);
+            lv_obj_set_width(card, 672);
+            lv_obj_set_height(card, LV_SIZE_CONTENT);
+            lv_obj_set_style_bg_color(card, lv_color_hex(kColorCard), LV_PART_MAIN);
+            lv_obj_set_style_border_width(card, 0, LV_PART_MAIN);
+            lv_obj_set_style_radius(card, 14, LV_PART_MAIN);
+            lv_obj_set_style_pad_all(card, 14, LV_PART_MAIN);
+            lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+            lv_obj_set_style_pad_row(card, 6, LV_PART_MAIN);
+            lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_event_cb(card, OnSessionClicked, LV_EVENT_CLICKED,
+                                reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
+
+            uint32_t act_color = kColorHint;
+            const char* act_label = "休眠";
+            ActivityStyle(s.activity, &act_color, &act_label);
+
+            lv_obj_t* row = lv_obj_create(card);
+            lv_obj_set_width(row, 640);
+            lv_obj_set_height(row, LV_SIZE_CONTENT);
+            lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, LV_PART_MAIN);
+            lv_obj_set_style_border_width(row, 0, LV_PART_MAIN);
+            lv_obj_set_style_pad_all(row, 0, LV_PART_MAIN);
+            lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
+
+            lv_obj_t* name = MakeLabel(row, s.title.empty() ? s.id.c_str() : s.title.c_str(),
+                                       &font_puhui_20_4, kColorText);
+            lv_obj_align(name, LV_ALIGN_TOP_LEFT, 0, 0);
+            lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+            lv_obj_set_width(name, 500);
+            lv_obj_remove_flag(name, LV_OBJ_FLAG_CLICKABLE);
+
+            lv_obj_t* act = MakeLabel(row, act_label, &font_puhui_20_4, act_color);
+            lv_obj_align(act, LV_ALIGN_TOP_RIGHT, 0, 0);
+            lv_obj_remove_flag(act, LV_OBJ_FLAG_CLICKABLE);
+
+            if (!s.summary.empty()) {
+                lv_obj_t* sum = MakeLabel(card, s.summary.c_str(), &font_puhui_20_4, kColorHint);
+                lv_label_set_long_mode(sum, LV_LABEL_LONG_DOT);
+                lv_obj_set_width(sum, 640);
+                lv_obj_remove_flag(sum, LV_OBJ_FLAG_CLICKABLE);
+            }
         }
     }
 }

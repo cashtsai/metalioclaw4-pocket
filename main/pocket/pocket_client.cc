@@ -3,10 +3,10 @@
 #include <memory>
 
 #include "cJSON.h"
+#include "esp_crt_bundle.h"
+#include "esp_http_client.h"
 #include "esp_log.h"
 #include "mbedtls/base64.h"
-
-#include "board.h"
 
 namespace pocket {
 
@@ -53,41 +53,64 @@ std::string JsonEscape(const std::string& in) {
     return out;
 }
 
-// 共用:帶 Bearer 的 GET,回 (status, body)。
-int AuthedGet(const std::string& token, const std::string& url, std::string* body) {
-    auto network = Board::GetInstance().GetNetwork();
-    if (network == nullptr) return -1;
-    auto http = network->CreateHttp(0);
-    if (http == nullptr) return -1;
-    http->SetTimeout(12000);
-    http->SetHeader("Authorization", ("Bearer " + token).c_str());
-    http->SetHeader("Accept", "application/json");
-    http->SetHeader("Connection", "close");
-    if (!http->Open("GET", url)) return -1;
-    int status = http->GetStatusCode();
-    if (body != nullptr) *body = http->ReadAll();
-    http->Close();
+// 統一傳輸層:IDF 原生 esp_http_client(逾時可靠、x509 bundle)。
+// 78__esp-ml307 的手刻 client 在大回應/逾時路徑上會永久卡死,全面棄用。
+int DoRequest(esp_http_client_method_t method, const std::string& url,
+              const std::string& token, const std::string* body,
+              std::string* resp, int timeout_ms) {
+    esp_http_client_config_t cfg = {};
+    cfg.url = url.c_str();
+    cfg.timeout_ms = timeout_ms;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.buffer_size = 2048;
+    cfg.buffer_size_tx = 2048;
+    cfg.disable_auto_redirect = false;
+    esp_http_client_handle_t h = esp_http_client_init(&cfg);
+    if (h == nullptr) return -1;
+    esp_http_client_set_method(h, method);
+    std::string bearer = "Bearer " + token;
+    if (!token.empty()) esp_http_client_set_header(h, "Authorization", bearer.c_str());
+    esp_http_client_set_header(h, "Accept", "application/json");
+    if (body != nullptr) {
+        esp_http_client_set_header(h, "Content-Type", "application/json");
+    }
+    int status = -1;
+    esp_err_t err = esp_http_client_open(h, body ? body->size() : 0);
+    if (err == ESP_OK) {
+        bool write_ok = true;
+        if (body != nullptr && !body->empty()) {
+            size_t off = 0;
+            while (off < body->size()) {
+                int n = esp_http_client_write(h, body->data() + off,
+                                              body->size() - off);
+                if (n <= 0) { write_ok = false; break; }
+                off += static_cast<size_t>(n);
+            }
+        }
+        if (write_ok && esp_http_client_fetch_headers(h) >= 0) {
+            status = esp_http_client_get_status_code(h);
+            if (resp != nullptr) {
+                char chunk[1024];
+                int n;
+                while ((n = esp_http_client_read(h, chunk, sizeof(chunk))) > 0) {
+                    resp->append(chunk, static_cast<size_t>(n));
+                }
+            }
+        }
+    } else {
+        ESP_LOGW(TAG, "http open failed: %s", esp_err_to_name(err));
+    }
+    esp_http_client_cleanup(h);
     return status;
 }
 
-// 共用:帶 Bearer 的 POST JSON,回 (status, resp)。
+int AuthedGet(const std::string& token, const std::string& url, std::string* body) {
+    return DoRequest(HTTP_METHOD_GET, url, token, nullptr, body, 15000);
+}
+
 int AuthedPostJson(const std::string& token, const std::string& url,
                    std::string body, std::string* resp) {
-    auto network = Board::GetInstance().GetNetwork();
-    if (network == nullptr) return -1;
-    auto http = network->CreateHttp(0);
-    if (http == nullptr) return -1;
-    http->SetTimeout(15000);
-    http->SetContent(std::move(body));
-    http->SetHeader("Authorization", ("Bearer " + token).c_str());
-    http->SetHeader("Content-Type", "application/json");
-    http->SetHeader("Accept", "application/json");
-    http->SetHeader("Connection", "close");
-    if (!http->Open("POST", url)) return -1;
-    int status = http->GetStatusCode();
-    if (resp != nullptr) *resp = http->ReadAll();
-    http->Close();
-    return status;
+    return DoRequest(HTTP_METHOD_POST, url, token, &body, resp, 20000);
 }
 
 std::string JsonDetail(const std::string& resp, int status) {
@@ -106,39 +129,17 @@ std::string JsonDetail(const std::string& resp, int status) {
 
 ClaimResult ClaimCode(const std::string& base, const std::string& code) {
     ClaimResult r;
-    auto network = Board::GetInstance().GetNetwork();
-    if (network == nullptr) {
-        r.status = -1;
-        r.error = "no network";
-        return r;
-    }
-    auto http = network->CreateHttp(0);
-    if (http == nullptr) {
-        r.status = -1;
-        r.error = "create http failed";
-        return r;
-    }
-
     std::string body = "{\"code\":\"" + Sanitize(code) +
                        "\",\"device_name\":\"Claw4\",\"platform\":\"claw4\"}";
-    http->SetTimeout(15000);
-    http->SetContent(std::move(body));
-    http->SetHeader("Content-Type", "application/json");
-    http->SetHeader("Accept", "application/json");
-    http->SetHeader("Connection", "close");
-
+    std::string resp;
     const std::string url = base + "/pair/claim";
     ESP_LOGI(TAG, "POST %s", url.c_str());
-    if (!http->Open("POST", url)) {
-        r.status = -1;
+    r.status = DoRequest(HTTP_METHOD_POST, url, "", &body, &resp, 15000);
+    if (r.status < 0) {
         r.error = "連不上 " + base;
         return r;
     }
-    r.status = http->GetStatusCode();
-    const std::string resp = http->ReadAll();
-    http->Close();
     ESP_LOGI(TAG, "claim status=%d body=%.200s", r.status, resp.c_str());
-
     cJSON* root = cJSON_Parse(resp.c_str());
     if (r.status == 200 && root != nullptr) {
         cJSON* token = cJSON_GetObjectItem(root, "token");
@@ -146,59 +147,27 @@ ClaimResult ClaimCode(const std::string& base, const std::string& code) {
         if (cJSON_IsString(token) && token->valuestring[0] != '\0') {
             r.ok = true;
             r.token = token->valuestring;
-            if (cJSON_IsString(device_id)) {
-                r.device_id = device_id->valuestring;
-            }
+            if (cJSON_IsString(device_id)) r.device_id = device_id->valuestring;
         } else {
             r.error = "回應缺 token";
         }
     } else {
-        // bridge 的錯誤格式:{"detail": "..."},拿人話給 UI。
         if (root != nullptr) {
             cJSON* detail = cJSON_GetObjectItem(root, "detail");
-            if (cJSON_IsString(detail)) {
-                r.error = detail->valuestring;
-            }
+            if (cJSON_IsString(detail)) r.error = detail->valuestring;
         }
-        if (r.error.empty()) {
-            r.error = "HTTP " + std::to_string(r.status);
-        }
+        if (r.error.empty()) r.error = "HTTP " + std::to_string(r.status);
     }
-    if (root != nullptr) {
-        cJSON_Delete(root);
-    }
+    if (root != nullptr) cJSON_Delete(root);
     return r;
 }
 
 ApprovalList ListPendingApprovals(const std::string& base, const std::string& token) {
     ApprovalList out;
-    auto network = Board::GetInstance().GetNetwork();
-    if (network == nullptr) {
-        out.status = -1;
-        out.error = "no network";
-        return out;
-    }
-    auto http = network->CreateHttp(0);
-    if (http == nullptr) {
-        out.status = -1;
-        out.error = "create http failed";
-        return out;
-    }
-    http->SetTimeout(12000);
-    http->SetHeader("Authorization", ("Bearer " + token).c_str());
-    http->SetHeader("Accept", "application/json");
-    http->SetHeader("Connection", "close");
-    const std::string url = base + "/app/v1/approvals?status=pending&limit=20";
-    if (!http->Open("GET", url)) {
-        out.status = -1;
-        out.error = "連不上 " + base;
-        return out;
-    }
-    out.status = http->GetStatusCode();
-    const std::string resp = http->ReadAll();
-    http->Close();
+    std::string resp;
+    out.status = AuthedGet(token, base + "/app/v1/approvals?status=pending&limit=20", &resp);
     if (out.status != 200) {
-        out.error = "HTTP " + std::to_string(out.status);
+        out.error = out.status < 0 ? ("連不上 " + base) : ("HTTP " + std::to_string(out.status));
         return out;
     }
     cJSON* root = cJSON_Parse(resp.c_str());
@@ -246,41 +215,14 @@ ApprovalList ListPendingApprovals(const std::string& base, const std::string& to
 int DecideApproval(const std::string& base, const std::string& token,
                    const std::string& id, const std::string& key,
                    std::string* err) {
-    auto network = Board::GetInstance().GetNetwork();
-    if (network == nullptr) {
-        if (err) *err = "no network";
-        return -1;
-    }
-    auto http = network->CreateHttp(0);
-    if (http == nullptr) {
-        if (err) *err = "create http failed";
-        return -1;
-    }
     std::string body = "{\"key\":\"" + Sanitize(key) + "\"}";
-    http->SetTimeout(12000);
-    http->SetContent(std::move(body));
-    http->SetHeader("Authorization", ("Bearer " + token).c_str());
-    http->SetHeader("Content-Type", "application/json");
-    http->SetHeader("Accept", "application/json");
-    http->SetHeader("Connection", "close");
+    std::string resp;
     const std::string url = base + "/app/v1/approvals/" + id + "/decision";
     ESP_LOGI(TAG, "POST %s key=%s", url.c_str(), key.c_str());
-    if (!http->Open("POST", url)) {
-        if (err) *err = "連不上 " + base;
-        return -1;
-    }
-    int status = http->GetStatusCode();
-    const std::string resp = http->ReadAll();
-    http->Close();
+    int status = AuthedPostJson(token, url, std::move(body), &resp);
     ESP_LOGI(TAG, "decision status=%d body=%.120s", status, resp.c_str());
-    if (status != 200 && err) {
-        cJSON* root = cJSON_Parse(resp.c_str());
-        if (root != nullptr) {
-            cJSON* detail = cJSON_GetObjectItem(root, "detail");
-            if (cJSON_IsString(detail)) *err = detail->valuestring;
-            cJSON_Delete(root);
-        }
-        if (err->empty()) *err = "HTTP " + std::to_string(status);
+    if (status != 200 && err != nullptr) {
+        *err = status < 0 ? ("連不上 " + base) : JsonDetail(resp, status);
     }
     return status;
 }
@@ -436,33 +378,12 @@ int SendVoiceInput(const std::string& base, const std::string& token,
     }
     body += "\"}]}";
 
-    auto network = Board::GetInstance().GetNetwork();
-    if (network == nullptr) {
-        if (err) *err = "no network";
-        return -1;
-    }
-    auto http = network->CreateHttp(0);
-    if (http == nullptr) {
-        if (err) *err = "create http failed";
-        return -1;
-    }
-    // 轉寫在 bridge 端同步完成才回 ack(iOS 給 180 秒,我們給 120)。
-    http->SetTimeout(120000);
-    http->SetContent(std::move(body));
-    http->SetHeader("Authorization", ("Bearer " + token).c_str());
-    http->SetHeader("Content-Type", "application/json");
-    http->SetHeader("Accept", "application/json");
-    http->SetHeader("Connection", "close");
     const std::string url = base + "/app/v2/sessions/" + session_id + "/input";
     ESP_LOGI(TAG, "voice input %s (%u B wav)", session_id.c_str(),
              static_cast<unsigned>(wav_len));
-    if (!http->Open("POST", url)) {
-        if (err) *err = "連不上 " + base;
-        return -1;
-    }
-    int status = http->GetStatusCode();
-    const std::string resp = http->ReadAll();
-    http->Close();
+    std::string resp;
+    // 轉寫在 bridge 端同步完成才回 ack(iOS 給 180 秒,我們給 120)。
+    int status = DoRequest(HTTP_METHOD_POST, url, token, &body, &resp, 120000);
     ESP_LOGI(TAG, "voice input -> %d body=%.160s", status, resp.c_str());
     if (status == 200) {
         cJSON* root = cJSON_Parse(resp.c_str());
@@ -483,25 +404,7 @@ int SendVoiceInput(const std::string& base, const std::string& token,
 }
 
 int AuthCheck(const std::string& base, const std::string& token) {
-    auto network = Board::GetInstance().GetNetwork();
-    if (network == nullptr) {
-        return -1;
-    }
-    auto http = network->CreateHttp(0);
-    if (http == nullptr) {
-        return -1;
-    }
-    http->SetTimeout(10000);
-    http->SetHeader("Authorization", ("Bearer " + token).c_str());
-    http->SetHeader("Accept", "application/json");
-    http->SetHeader("Connection", "close");
-    const std::string url = base + "/app/v1/approvals?limit=1";
-    if (!http->Open("GET", url)) {
-        return -1;
-    }
-    int status = http->GetStatusCode();
-    http->ReadAll();
-    http->Close();
+    int status = AuthedGet(token, base + "/app/v1/approvals?limit=1", nullptr);
     ESP_LOGI(TAG, "auth check %s -> %d", base.c_str(), status);
     return status;
 }
