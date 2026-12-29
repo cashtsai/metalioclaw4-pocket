@@ -1035,7 +1035,11 @@ void OtaWorkerTask(void*) {
     std::string url;
     {
         Settings s("pocket");
-        url = s.GetString("ota_url", "http://192.168.66.30:8070/xiaozhi.bin");
+        // 預設抓 GitHub latest release(302 轉址由 Ota::Upgrade 跟隨);
+        // 開發時可在 NVS pocket/ota_url 覆蓋成區網位址。
+        url = s.GetString(
+            "ota_url",
+            "https://github.com/cashtsai/metalioclaw4-pocket/releases/latest/download/xiaozhi.bin");
     }
     ESP_LOGI(TAG, "manual OTA from %s", url.c_str());
     Ota ota;

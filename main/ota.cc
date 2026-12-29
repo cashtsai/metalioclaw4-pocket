@@ -312,13 +312,29 @@ bool Ota::Upgrade(const std::string& firmware_url) {
 
     auto network = Board::GetInstance().GetNetwork();
     auto http = network->CreateHttp(0);
-    if (!http->Open("GET", firmware_url)) {
-        ESP_LOGE(TAG, "Failed to open HTTP connection");
-        return false;
-    }
-
-    if (http->GetStatusCode() != 200) {
-        ESP_LOGE(TAG, "Failed to get firmware, status code: %d", http->GetStatusCode());
+    // GitHub Releases 的下載連結會 302 轉到 CDN:手動跟隨,最多 5 跳。
+    std::string url = firmware_url;
+    for (int hop = 0; ; ++hop) {
+        if (!http->Open("GET", url)) {
+            ESP_LOGE(TAG, "Failed to open HTTP connection");
+            return false;
+        }
+        int code = http->GetStatusCode();
+        if (code == 200) break;
+        if ((code == 301 || code == 302 || code == 303 || code == 307 ||
+             code == 308) && hop < 5) {
+            std::string loc = http->GetResponseHeader("Location");
+            http->Close();
+            if (loc.empty()) {
+                ESP_LOGE(TAG, "Redirect %d without Location", code);
+                return false;
+            }
+            ESP_LOGI(TAG, "Redirect %d -> %s", code, loc.c_str());
+            url = std::move(loc);
+            http = network->CreateHttp(0);
+            continue;
+        }
+        ESP_LOGE(TAG, "Failed to get firmware, status code: %d", code);
         return false;
     }
 
