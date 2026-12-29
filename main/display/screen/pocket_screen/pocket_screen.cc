@@ -55,7 +55,6 @@ lv_obj_t* s_sb_bridge_dot = nullptr;
 lv_timer_t* s_sb_timer = nullptr;
 // 儀表板元件(1 秒 tick 更新)
 lv_obj_t* s_dash_clock = nullptr;
-lv_obj_t* s_dash_date = nullptr;
 
 View s_view = kViewDashboard;
 std::string s_filter_provider;      // kViewSessions 顯示哪個 provider
@@ -187,10 +186,10 @@ void PairWorkerTask(void*) {
     auto hosts = pocket::CandidateHosts();
     pocket::ClaimResult last;
     for (const auto& host : hosts) {
-        PostStatus("连接 " + host + " …", pocket::T().muted);
+        PostStatus("連線 " + host + " …", pocket::T().muted);
         last = pocket::ClaimCode(host, code);
         if (last.ok) {
-            PostStatus("验证 token …", pocket::T().muted);
+            PostStatus("驗證 token …", pocket::T().muted);
             int st = pocket::AuthCheck(host, last.token);
             if (st == 200) {
                 pocket::PairingInfo info;
@@ -207,11 +206,11 @@ void PairWorkerTask(void*) {
                 return;
             }
             last.ok = false;
-            last.error = "token 验证失败 HTTP " + std::to_string(st);
+            last.error = "token 驗證失敗 HTTP " + std::to_string(st);
         }
         if (last.status == 400 || last.status == 429) break;
     }
-    PostStatus("配对失败:" + last.error, pocket::T().danger);
+    PostStatus("配對失敗:" + last.error, pocket::T().danger);
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
         if (ScreenAlive()) SetPairButtonEnabled(true);
         esp_lv_adapter_unlock();
@@ -227,7 +226,7 @@ void OnPairClicked(lv_event_t*) {
     while (!code.empty() && (code.back() == ' ' || code.back() == '\n')) code.pop_back();
     if (code.empty()) {
         if (s_status) {
-            lv_label_set_text(s_status, "先输入配对码");
+            lv_label_set_text(s_status, "先輸入配對碼");
             lv_obj_set_style_text_color(s_status, lv_color_hex(pocket::T().danger), LV_PART_MAIN);
         }
         return;
@@ -236,7 +235,7 @@ void OnPairClicked(lv_event_t*) {
     s_action_busy = true;
     SetPairButtonEnabled(false);
     if (s_status) {
-        lv_label_set_text(s_status, "配对中…");
+        lv_label_set_text(s_status, "配對中…");
         lv_obj_set_style_text_color(s_status, lv_color_hex(pocket::T().muted), LV_PART_MAIN);
     }
     if (xTaskCreate(PairWorkerTask, "pocket_pair", 16384, nullptr, 5, nullptr) != pdPASS) {
@@ -294,8 +293,8 @@ void RefreshApprovalsTask(void* arg) {
                 RebuildApprovalCards();
                 if (s_status != nullptr) {
                     std::string msg = s_approvals.empty()
-                        ? "没有待审核事项"
-                        : ("待审核 " + std::to_string(s_pending_total) + " 件");
+                        ? "沒有待審核事項"
+                        : ("待審核 " + std::to_string(s_pending_total) + " 件");
                     lv_label_set_text(s_status, msg.c_str());
                     lv_obj_set_style_text_color(
                         s_status,
@@ -303,7 +302,7 @@ void RefreshApprovalsTask(void* arg) {
                         LV_PART_MAIN);
                 }
             } else if (s_status != nullptr) {
-                lv_label_set_text(s_status, ("刷新失败:" + r.error).c_str());
+                lv_label_set_text(s_status, ("更新失敗:" + r.error).c_str());
                 lv_obj_set_style_text_color(s_status, lv_color_hex(pocket::T().danger), LV_PART_MAIN);
             }
         }
@@ -323,7 +322,7 @@ void RefreshRosterTask(void* arg) {
                 s_sessions = std::move(r.items);
                 RebuildSessionList();
             } else if (s_status != nullptr) {
-                lv_label_set_text(s_status, ("刷新失败:" + r.error).c_str());
+                lv_label_set_text(s_status, ("更新失敗:" + r.error).c_str());
                 lv_obj_set_style_text_color(s_status, lv_color_hex(pocket::T().danger), LV_PART_MAIN);
             }
         }
@@ -350,7 +349,7 @@ void RefreshCardsTask(void* arg) {
                         LV_PART_MAIN);
                 }
             } else if (s_status != nullptr) {
-                lv_label_set_text(s_status, ("载入失败:" + r.error).c_str());
+                lv_label_set_text(s_status, ("載入失敗:" + r.error).c_str());
                 lv_obj_set_style_text_color(s_status, lv_color_hex(pocket::T().danger), LV_PART_MAIN);
             }
         }
@@ -401,8 +400,8 @@ void DecideWorkerTask(void*) {
     auto info = pocket::Load();
     std::string err;
     int st = pocket::DecideApproval(info.host, info.token, s_decide_id, s_decide_key, &err);
-    if (st == 200) PostStatus("已送出决定 ✓", pocket::T().success);
-    else PostStatus("决定失败:" + err, pocket::T().danger);
+    if (st == 200) PostStatus("已送出決定 ✓", pocket::T().success);
+    else PostStatus("決定失敗:" + err, pocket::T().danger);
     s_action_busy = false;
     StartRefresh();
     vTaskDelete(nullptr);
@@ -418,7 +417,7 @@ void OnOptionClicked(lv_event_t* e) {
     s_decide_key = s_approvals[ai].options[oi].key;
     s_action_busy = true;
     if (s_status != nullptr) {
-        lv_label_set_text(s_status, "送出决定…");
+        lv_label_set_text(s_status, "送出決定…");
         lv_obj_set_style_text_color(s_status, lv_color_hex(pocket::T().muted), LV_PART_MAIN);
     }
     if (xTaskCreate(DecideWorkerTask, "pocket_decide", 16384, nullptr, 5, nullptr) != pdPASS) {
@@ -434,8 +433,8 @@ void SendInputTask(void*) {
     bool queued = false;
     std::string err;
     int st = pocket::SendInput(info.host, info.token, s_detail_id, s_input_content, &queued, &err);
-    if (st == 200) PostStatus(queued ? "已排队(对方忙)" : "已送出 ✓", pocket::T().success);
-    else PostStatus("送出失败:" + err, pocket::T().danger);
+    if (st == 200) PostStatus(queued ? "已排隊(對方忙)" : "已送出 ✓", pocket::T().success);
+    else PostStatus("送出失敗:" + err, pocket::T().danger);
     s_action_busy = false;
     vTaskDelay(pdMS_TO_TICKS(1200));
     StartRefresh();
@@ -460,8 +459,8 @@ void InterruptTask(void*) {
     std::string err;
     int st = pocket::InterruptSession(info.host, info.token, s_detail_id, &err);
     if (st == 200) PostStatus("已喊停 ✓", pocket::T().success);
-    else if (st == 409) PostStatus("它现在没有在跑的回合", pocket::T().muted);
-    else PostStatus("喊停失败:" + err, pocket::T().danger);
+    else if (st == 409) PostStatus("它現在沒有在跑的回合", pocket::T().muted);
+    else PostStatus("喊停失敗:" + err, pocket::T().danger);
     s_action_busy = false;
     vTaskDelete(nullptr);
 }
@@ -519,7 +518,7 @@ void VoiceWorkerTask(void*) {
     constexpr size_t kPcmMax = static_cast<size_t>(kRate) * 2 * kMaxSec;
     uint8_t* buf = static_cast<uint8_t*>(heap_caps_malloc(kPcmMax + 44, MALLOC_CAP_SPIRAM));
     if (buf == nullptr) {
-        PostStatus("内存不足", pocket::T().danger);
+        PostStatus("記憶體不足", pocket::T().danger);
         if (wake_disabled_by_us && app.IsVoiceUiActive()) as.EnableWakeWordDetection(true);
         s_rec_active = false;
         vTaskDelete(nullptr);
@@ -549,7 +548,7 @@ void VoiceWorkerTask(void*) {
     if (wake_disabled_by_us && app.IsVoiceUiActive()) as.EnableWakeWordDetection(true);
     const size_t pcm = written - 44;
     if (dur_ms < 400 || pcm < 2048) {
-        PostStatus("录音太短,再试一次", pocket::T().muted);
+        PostStatus("錄音太短,再試一次", pocket::T().muted);
         heap_caps_free(buf);
         s_rec_active = false;
         vTaskDelete(nullptr);
@@ -557,7 +556,7 @@ void VoiceWorkerTask(void*) {
     }
     FillWavHeader(buf, static_cast<uint32_t>(pcm));
     char hint[64];
-    snprintf(hint, sizeof(hint), "辨识中… (%.1fs)", dur_ms / 1000.0f);
+    snprintf(hint, sizeof(hint), "辨識中… (%.1fs)", dur_ms / 1000.0f);
     PostStatus(hint, pocket::T().muted);
     auto info = pocket::Load();
     bool queued = false;
@@ -570,10 +569,10 @@ void VoiceWorkerTask(void*) {
             if (transcript.size() > 60) transcript = transcript.substr(0, 60) + "…";
             PostStatus("已送出:" + transcript, pocket::T().success);
         } else {
-            PostStatus(queued ? "已排队(对方忙)" : "已送出 ✓", pocket::T().success);
+            PostStatus(queued ? "已排隊(對方忙)" : "已送出 ✓", pocket::T().success);
         }
     } else {
-        PostStatus("语音失败:" + err, pocket::T().danger);
+        PostStatus("語音失敗:" + err, pocket::T().danger);
     }
     s_rec_active = false;
     vTaskDelay(pdMS_TO_TICKS(1500));
@@ -586,7 +585,7 @@ void OnTalkPressed(lv_event_t*) {
     s_rec_active = true;
     s_rec_stop = false;
     if (s_status != nullptr) {
-        lv_label_set_text(s_status, "正在录音…松开送出");
+        lv_label_set_text(s_status, "錄音中…放開送出");
         lv_obj_set_style_text_color(s_status, lv_color_hex(pocket::T().accent), LV_PART_MAIN);
     }
     if (xTaskCreate(VoiceWorkerTask, "pocket_voice", 16384, nullptr, 5, nullptr) != pdPASS) {
@@ -663,7 +662,7 @@ void OtaWorkerTask(void*) {
     ESP_LOGI(TAG, "manual OTA from %s", url.c_str());
     Ota ota;
     bool ok = Application::GetInstance().UpgradeFirmware(ota, url);
-    if (!ok) PostStatus("OTA 失败,维持当前版本", pocket::T().danger);
+    if (!ok) PostStatus("OTA 失敗,維持目前版本", pocket::T().danger);
     s_action_busy = false;
     vTaskDelete(nullptr);
 }
@@ -736,7 +735,7 @@ void BuildViewHeader(lv_obj_t* parent, const char* title, lv_event_cb_t on_back)
 // ---------------------------------------------------------------------------
 void BuildUnpaired(lv_obj_t* body) {
     const auto& t = pocket::T();
-    lv_obj_t* prompt = MakeLabel(body, "输入配对码(桌面端 pocket-pair 产生)",
+    lv_obj_t* prompt = MakeLabel(body, "輸入配對碼(桌面端 pocket-pair 產生)",
                                  &font_puhui_20_4, t.muted);
     lv_obj_align(prompt, LV_ALIGN_TOP_LEFT, 32, 8);
 
@@ -750,7 +749,7 @@ void BuildUnpaired(lv_obj_t* body) {
     lv_obj_set_style_bg_color(s_ta, lv_color_hex(t.surface), LV_PART_MAIN);
     lv_obj_set_style_text_color(s_ta, lv_color_hex(t.text), LV_PART_MAIN);
 
-    s_pair_btn = MakeButton(body, "开始配对", OnPairClicked, t.accent, t.on_accent, 280, 64);
+    s_pair_btn = MakeButton(body, "開始配對", OnPairClicked, t.accent, t.on_accent, 280, 64);
     lv_obj_align(s_pair_btn, LV_ALIGN_TOP_LEFT, 32, 128);
 
     s_status = MakeLabel(body, "", &font_puhui_20_4, t.muted);
@@ -780,13 +779,34 @@ void BuildDashboard(lv_obj_t* body) {
     lv_obj_set_style_pad_row(col, 12, LV_PART_MAIN);
     lv_obj_set_scroll_dir(col, LV_DIR_VER);
 
-    // 1) 時鐘 hero
+    // 1) hero:主機狀態一句話 + 時間(iOS 儀表板同款)
     lv_obj_t* hero = MakeCard(col, 688);
-    lv_obj_set_height(hero, 96);
-    s_dash_clock = MakeLabel(hero, "--:--", &font_puhui_number_50_4, t.text);
-    lv_obj_align(s_dash_clock, LV_ALIGN_LEFT_MID, 4, 0);
-    s_dash_date = MakeLabel(hero, "", &font_puhui_20_4, t.muted);
-    lv_obj_align(s_dash_date, LV_ALIGN_RIGHT_MID, -4, 0);
+    lv_obj_set_height(hero, 112);
+    int hero_working = 0, hero_needs = 0;
+    for (const auto& si : s_sessions) {
+        if (si.activity == "working") ++hero_working;
+        else if (si.activity == "needs_input") ++hero_needs;
+    }
+    char hbuf[96];
+    uint32_t hcolor = t.text;
+    if (!s_bridge_ok && s_last_sync_us == 0) {
+        snprintf(hbuf, sizeof(hbuf), "連線中…");
+        hcolor = t.muted;
+    } else if (!s_bridge_ok) {
+        snprintf(hbuf, sizeof(hbuf), "橋接離線");
+        hcolor = t.danger;
+    } else if (hero_needs > 0) {
+        snprintf(hbuf, sizeof(hbuf), "%d 件等你回", hero_needs);
+        hcolor = t.accent;
+    } else if (hero_working > 0) {
+        snprintf(hbuf, sizeof(hbuf), "主機連著 · %d 個工作在跑", hero_working);
+    } else {
+        snprintf(hbuf, sizeof(hbuf), "主機連著 · 目前都閒著");
+    }
+    lv_obj_t* hs = MakeLabel(hero, hbuf, &font_puhui_30_4, hcolor);
+    lv_obj_align(hs, LV_ALIGN_TOP_LEFT, 2, 0);
+    s_dash_clock = MakeLabel(hero, "--:--", &font_puhui_20_4, t.muted);
+    lv_obj_align(s_dash_clock, LV_ALIGN_BOTTOM_LEFT, 2, 0);
 
     // 2) 核准警示卡(固定位置,靠顏色切換;CIS:紅是訊號不是地毯)
     lv_obj_t* appr = MakeCard(col, 688);
@@ -797,7 +817,7 @@ void BuildDashboard(lv_obj_t* body) {
         lv_obj_set_style_border_color(appr, lv_color_hex(t.accent), LV_PART_MAIN);
         lv_obj_set_style_border_width(appr, 2, LV_PART_MAIN);
 
-        lv_obj_t* title = MakeLabel(appr, "待审核", &font_puhui_30_4, t.text);
+        lv_obj_t* title = MakeLabel(appr, "待審核", &font_puhui_30_4, t.text);
         lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, 2);
 
         // Star Yellow 計數徽章
@@ -815,7 +835,7 @@ void BuildDashboard(lv_obj_t* body) {
                                   &font_puhui_20_4, t.on_amber);
         lv_obj_center(cnt);
 
-        lv_obj_t* go = MakeButton(appr, "审核中心 ›", OnGoApprovals,
+        lv_obj_t* go = MakeButton(appr, "審核中心 ›", OnGoApprovals,
                                   t.accent, t.on_accent, 190, 52);
         lv_obj_align(go, LV_ALIGN_TOP_RIGHT, 0, 0);
 
@@ -832,16 +852,25 @@ void BuildDashboard(lv_obj_t* body) {
     } else {
         lv_obj_t* dot = MakeDot(appr, 12, pending == 0 ? t.success : t.faint);
         lv_obj_align(dot, LV_ALIGN_LEFT_MID, 2, 0);
-        lv_obj_t* msg = MakeLabel(appr, pending == 0 ? "目前无待审核" : "待审核 载入中…",
+        lv_obj_t* msg = MakeLabel(appr, pending == 0 ? "目前無待審核" : "待審核 載入中…",
                                   &font_puhui_20_4, t.muted);
         lv_obj_align(msg, LV_ALIGN_LEFT_MID, 26, 0);
         lv_obj_set_height(appr, 64);
     }
 
-    // 3) provider 列卡
-    lv_obj_t* sess = MakeCard(col, 688);
-    static const char* kProvs[] = {"cc2", "codex", "hermes", "openclaw"};
-    int sy = 0;
+    // 3) provider 磚(iOS 儀表板同款:雙欄、品牌淡色底、狀態大字 + 計數)
+    lv_obj_t* grid = lv_obj_create(col);
+    lv_obj_set_width(grid, 688);
+    lv_obj_set_height(grid, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(grid, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(grid, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(grid, 0, LV_PART_MAIN);
+    lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_column(grid, 12, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(grid, 12, LV_PART_MAIN);
+    lv_obj_remove_flag(grid, LV_OBJ_FLAG_SCROLLABLE);
+
+    static const char* kProvs[] = {"cc2", "codex", "hermes", "openclaw", "gemini", "grok"};
     for (const char* prov : kProvs) {
         int busy = 0, idle = 0, needs = 0, total = 0;
         for (const auto& si : s_sessions) {
@@ -854,41 +883,47 @@ void BuildDashboard(lv_obj_t* body) {
         // cc2/codex 永遠畫;其他只在有 session 時畫(iOS 同規則)
         if (total == 0 && strcmp(prov, "cc2") != 0 && strcmp(prov, "codex") != 0) continue;
 
-        lv_obj_t* row = lv_obj_create(sess);
-        lv_obj_set_size(row, 656, 52);
-        lv_obj_align(row, LV_ALIGN_TOP_LEFT, 0, sy);
-        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, LV_PART_MAIN);
-        lv_obj_set_style_border_width(row, 0, LV_PART_MAIN);
-        lv_obj_set_style_pad_all(row, 0, LV_PART_MAIN);
-        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(row, OnProviderTileClicked, LV_EVENT_CLICKED,
+        lv_obj_t* tile = lv_obj_create(grid);
+        lv_obj_set_size(tile, 338, 148);
+        lv_obj_set_style_bg_color(tile, lv_color_hex(pocket::ProviderColor(prov, t)),
+                                  LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(tile, 36, LV_PART_MAIN);  // 品牌淡色底
+        lv_obj_set_style_border_color(
+            tile, lv_color_hex(needs > 0 ? t.accent : t.border), LV_PART_MAIN);
+        lv_obj_set_style_border_width(tile, needs > 0 ? 2 : 1, LV_PART_MAIN);
+        lv_obj_set_style_radius(tile, 14, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(tile, 16, LV_PART_MAIN);
+        lv_obj_set_style_shadow_width(tile, 0, LV_PART_MAIN);
+        lv_obj_remove_flag(tile, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(tile, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(tile, OnProviderTileClicked, LV_EVENT_CLICKED,
                             const_cast<char*>(prov));
 
-        lv_obj_t* dot = MakeDot(row, 10, busy > 0 ? t.success : t.faint);
-        lv_obj_align(dot, LV_ALIGN_LEFT_MID, 2, 0);
-        lv_obj_t* code = MakeDot(row, 6, pocket::ProviderColor(prov, t));
-        lv_obj_align(code, LV_ALIGN_LEFT_MID, 20, 2);
-        lv_obj_t* name = MakeLabel(row, pocket::ProviderName(prov), &font_puhui_20_4, t.text);
-        lv_obj_align(name, LV_ALIGN_LEFT_MID, 38, 0);
+        lv_obj_t* dot = MakeDot(tile, 12, pocket::ProviderColor(prov, t));
+        lv_obj_align(dot, LV_ALIGN_TOP_LEFT, 0, 6);
+        lv_obj_t* name = MakeLabel(tile, pocket::ProviderName(prov), &font_puhui_20_4, t.text);
+        lv_obj_align(name, LV_ALIGN_TOP_LEFT, 22, 0);
 
-        char stat[72];
+        char big[32];
+        uint32_t big_color;
         if (needs > 0) {
-            snprintf(stat, sizeof(stat), "等你回 %d · 忙 %d · 闲 %d ›", needs, busy, idle);
+            snprintf(big, sizeof(big), "等你回 %d", needs);
+            big_color = t.accent;
+        } else if (busy > 0) {
+            snprintf(big, sizeof(big), "處理中");
+            big_color = t.success;
         } else {
-            snprintf(stat, sizeof(stat), "忙 %d · 闲 %d ›", busy, idle);
+            snprintf(big, sizeof(big), "閒置");
+            big_color = t.muted;
         }
-        lv_obj_t* right = MakeLabel(row, stat, &font_puhui_20_4,
-                                    needs > 0 ? t.accent : t.muted);
-        lv_obj_align(right, LV_ALIGN_RIGHT_MID, -2, 0);
-        sy += 52;
+        lv_obj_t* word = MakeLabel(tile, big, &font_puhui_30_4, big_color);
+        lv_obj_align(word, LV_ALIGN_TOP_LEFT, 0, 42);
+
+        char cnts[48];
+        snprintf(cnts, sizeof(cnts), "處理中 %d · 閒置 %d", busy, idle);
+        lv_obj_t* cl = MakeLabel(tile, cnts, &font_puhui_20_4, t.muted);
+        lv_obj_align(cl, LV_ALIGN_BOTTOM_LEFT, 0, 0);
     }
-    if (sy == 0) {
-        lv_obj_t* empty = MakeLabel(sess, "载入 session 中…", &font_puhui_20_4, t.faint);
-        lv_obj_align(empty, LV_ALIGN_TOP_LEFT, 0, 0);
-        sy = 40;
-    }
-    lv_obj_set_height(sess, sy + 32);
 
     // 4) 系統健康 + 工具
     lv_obj_t* health = MakeCard(col, 688);
@@ -896,7 +931,7 @@ void BuildDashboard(lv_obj_t* body) {
     lv_obj_t* bdot = MakeDot(health, 10, s_bridge_ok ? t.success : t.danger);
     lv_obj_align(bdot, LV_ALIGN_TOP_LEFT, 2, 8);
     auto info = pocket::Load();
-    std::string hostline = "Bridge · " + (info.host.empty() ? "未配对" : info.host);
+    std::string hostline = "Bridge · " + (info.host.empty() ? "未配對" : info.host);
     lv_obj_t* hl = MakeLabel(health, hostline.c_str(), &font_puhui_20_4, t.muted);
     lv_obj_align(hl, LV_ALIGN_TOP_LEFT, 24, 2);
     lv_label_set_long_mode(hl, LV_LABEL_LONG_DOT);
@@ -913,9 +948,9 @@ void BuildDashboard(lv_obj_t* body) {
     lv_obj_t* theme_btn = MakeButton(health, pocket::T().name, OnThemeClicked,
                                      t.raised, t.text, 150, 52);
     lv_obj_align(theme_btn, LV_ALIGN_BOTTOM_LEFT, 0, 0);
-    lv_obj_t* ota_btn = MakeButton(health, "更新固件", OnOtaClicked, t.raised, t.text, 170, 52);
+    lv_obj_t* ota_btn = MakeButton(health, "系統更新", OnOtaClicked, t.raised, t.text, 170, 52);
     lv_obj_align(ota_btn, LV_ALIGN_BOTTOM_LEFT, 166, 0);
-    lv_obj_t* unpair_btn = MakeButton(health, "解除配对", OnUnpairClicked,
+    lv_obj_t* unpair_btn = MakeButton(health, "解除配對", OnUnpairClicked,
                                       t.raised, t.danger, 170, 52);
     lv_obj_align(unpair_btn, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
 }
@@ -925,11 +960,11 @@ void BuildDashboard(lv_obj_t* body) {
 // ---------------------------------------------------------------------------
 void BuildApprovalsView(lv_obj_t* parent) {
     const auto& t = pocket::T();
-    BuildViewHeader(parent, "审核中心", OnGoDashboard);
-    lv_obj_t* refresh_btn = MakeButton(parent, "刷新", OnRefreshClicked, t.raised, t.text, 100, 48);
+    BuildViewHeader(parent, "審核中心", OnGoDashboard);
+    lv_obj_t* refresh_btn = MakeButton(parent, "重新整理", OnRefreshClicked, t.raised, t.text, 150, 48);
     lv_obj_align(refresh_btn, LV_ALIGN_TOP_RIGHT, -24, 0);
 
-    s_status = MakeLabel(parent, "加载中…", &font_puhui_20_4, t.muted);
+    s_status = MakeLabel(parent, "載入中…", &font_puhui_20_4, t.muted);
     lv_obj_align(s_status, LV_ALIGN_TOP_LEFT, 32, 54);
     lv_label_set_long_mode(s_status, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(s_status, 640);
@@ -943,7 +978,7 @@ void RebuildApprovalCards() {
     const auto& t = pocket::T();
     lv_obj_clean(s_list);
     if (s_approvals.empty()) {
-        lv_obj_t* empty = MakeLabel(s_list, "没有待审核事项", &font_puhui_20_4, t.muted);
+        lv_obj_t* empty = MakeLabel(s_list, "沒有待審核事項", &font_puhui_20_4, t.muted);
         lv_obj_set_width(empty, 656);
         return;
     }
@@ -1016,7 +1051,7 @@ void RebuildApprovalCards() {
 void BuildSessionsView(lv_obj_t* parent) {
     const auto& t = pocket::T();
     BuildViewHeader(parent, pocket::ProviderName(s_filter_provider.c_str()), OnGoDashboard);
-    lv_obj_t* refresh_btn = MakeButton(parent, "刷新", OnRefreshClicked, t.raised, t.text, 100, 48);
+    lv_obj_t* refresh_btn = MakeButton(parent, "重新整理", OnRefreshClicked, t.raised, t.text, 150, 48);
     lv_obj_align(refresh_btn, LV_ALIGN_TOP_RIGHT, -24, 0);
 
     s_status = MakeLabel(parent, "", &font_puhui_20_4, t.muted);
@@ -1074,11 +1109,11 @@ void RebuildSessionList() {
         }
     }
     if (shown == 0) {
-        lv_obj_t* empty = MakeLabel(s_list, "这个分区还没有 session", &font_puhui_20_4, t.muted);
+        lv_obj_t* empty = MakeLabel(s_list, "這區還沒有 session", &font_puhui_20_4, t.muted);
         lv_obj_set_width(empty, 656);
     }
     if (s_status != nullptr) {
-        lv_label_set_text(s_status, ("共 " + std::to_string(shown) + " 条").c_str());
+        lv_label_set_text(s_status, ("共 " + std::to_string(shown) + " 條").c_str());
         lv_obj_set_style_text_color(s_status, lv_color_hex(t.muted), LV_PART_MAIN);
     }
 }
@@ -1099,7 +1134,7 @@ void BuildDetailView(lv_obj_t* parent) {
     lv_obj_t* stop_btn = MakeButton(parent, "停", OnInterruptClicked, t.danger, 0xFFFFFF, 90, 48);
     lv_obj_align(stop_btn, LV_ALIGN_TOP_RIGHT, -24, 0);
 
-    s_status = MakeLabel(parent, "载入中…", &font_puhui_20_4, t.muted);
+    s_status = MakeLabel(parent, "載入中…", &font_puhui_20_4, t.muted);
     lv_obj_align(s_status, LV_ALIGN_TOP_LEFT, 32, 54);
     lv_label_set_long_mode(s_status, LV_LABEL_LONG_DOT);
     lv_obj_set_width(s_status, 640);
@@ -1113,7 +1148,7 @@ void BuildDetailView(lv_obj_t* parent) {
     lv_obj_set_style_radius(talk_btn, 32, LV_PART_MAIN);
     lv_obj_set_style_shadow_width(talk_btn, 0, LV_PART_MAIN);
     lv_obj_t* talk_lbl = lv_label_create(talk_btn);
-    lv_label_set_text(talk_lbl, "按住说话");
+    lv_label_set_text(talk_lbl, "按住說話");
     lv_obj_set_style_text_font(talk_lbl, &font_puhui_20_4, LV_PART_MAIN);
     lv_obj_set_style_text_color(talk_lbl, lv_color_hex(t.on_accent), LV_PART_MAIN);
     lv_obj_center(talk_lbl);
@@ -1122,7 +1157,7 @@ void BuildDetailView(lv_obj_t* parent) {
     lv_obj_add_event_cb(talk_btn, OnTalkReleased, LV_EVENT_PRESS_LOST, nullptr);
 
     static const char* kQuickGo = "繼續";
-    lv_obj_t* go_btn = MakeButton(parent, "继续", OnQuickSendClicked, t.raised, t.text, 140, 64,
+    lv_obj_t* go_btn = MakeButton(parent, "繼續", OnQuickSendClicked, t.raised, t.text, 140, 64,
                                   const_cast<char*>(kQuickGo));
     lv_obj_align(go_btn, LV_ALIGN_BOTTOM_LEFT, 370, -4);
     lv_obj_t* type_btn = MakeButton(parent, "打字", OnTypeClicked, t.raised, t.text, 150, 64);
@@ -1136,14 +1171,14 @@ void RebuildDetailCards() {
     const auto& t = pocket::T();
     lv_obj_clean(s_list);
     if (s_cards.empty()) {
-        lv_obj_t* empty = MakeLabel(s_list, "(还没有内容)", &font_puhui_20_4, t.muted);
+        lv_obj_t* empty = MakeLabel(s_list, "(還沒有內容)", &font_puhui_20_4, t.muted);
         lv_obj_set_width(empty, 656);
         return;
     }
 
     auto flush_steps = [&](std::vector<std::string>& tools, int& count) {
         if (count == 0) return;
-        std::string line = "⚙ ";
+        std::string line = "» ";
         for (size_t i = 0; i < tools.size() && i < 4; ++i) {
             if (i) line += "·";
             line += tools[i];
@@ -1214,13 +1249,15 @@ void StatusBarTick(lv_timer_t*) {
     }
     if (s_sb_time != nullptr) lv_label_set_text(s_sb_time, buf);
     if (s_dash_clock != nullptr && s_view == kViewDashboard) {
-        lv_label_set_text(s_dash_clock, buf);
-        if (s_dash_date != nullptr && tm_info.tm_year + 1900 >= 2025) {
+        if (tm_info.tm_year + 1900 >= 2025) {
             static const char* kWeek[] = {"日", "一", "二", "三", "四", "五", "六"};
-            char dbuf[48];
-            snprintf(dbuf, sizeof(dbuf), "%d月%d日 週%s", tm_info.tm_mon + 1,
-                     tm_info.tm_mday, kWeek[tm_info.tm_wday]);
-            lv_label_set_text(s_dash_date, dbuf);
+            char dbuf[64];
+            snprintf(dbuf, sizeof(dbuf), "%02d:%02d · %d月%d日 週%s", tm_info.tm_hour,
+                     tm_info.tm_min, tm_info.tm_mon + 1, tm_info.tm_mday,
+                     kWeek[tm_info.tm_wday]);
+            lv_label_set_text(s_dash_clock, dbuf);
+        } else {
+            lv_label_set_text(s_dash_clock, buf);
         }
     }
     int level = 0;
@@ -1311,7 +1348,6 @@ void BuildBody() {
     s_status = nullptr;
     s_list = nullptr;
     s_dash_clock = nullptr;
-    s_dash_date = nullptr;
     lv_obj_clean(s_body);
     if (!pocket::IsPaired()) {
         BuildUnpaired(s_body);
@@ -1389,6 +1425,5 @@ void PocketScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_sb_wifi_dot = nullptr;
         s_sb_bridge_dot = nullptr;
         s_dash_clock = nullptr;
-        s_dash_date = nullptr;
-    }
+        }
 }

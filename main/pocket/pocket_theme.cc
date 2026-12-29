@@ -33,9 +33,9 @@ const Theme kThemes[] = {
         0x1D7A4A, 0xB42318, 0x1F6AA1, 0x9A7B00,
         0xD47345, 0x338C80, 0xC41E30, 0x4285F4,
     },
-    // 2 指揮艙(暗,高密度監控)
+    // 2 暗色(高密度監控;「艙」puhui 字型缺字,故名暗色)
     {
-        "指揮艙",
+        "暗色",
         0x131317, 0x1E1E25, 0x0E0E12, 0x26262E,
         0xF2F2F5, 0x9A9AA2, 0x70707A, 0x2F2F33,
         0xFF4D4A, 0xFFFFFF, 0x4A2B2C,
@@ -80,10 +80,10 @@ void ActivityStyle(const char* activity, const Theme& t, uint32_t* color,
                    const char** label) {
     const char* a = activity ? activity : "";
     if (strcmp(a, "needs_input") == 0) { *color = t.accent; *label = "等你回"; }
-    else if (strcmp(a, "working") == 0) { *color = t.success; *label = "工作中"; }
+    else if (strcmp(a, "working") == 0) { *color = t.success; *label = "處理中"; }
     else if (strcmp(a, "completed") == 0) { *color = t.success; *label = "已完成"; }
     else if (strcmp(a, "dead") == 0) { *color = t.danger; *label = "故障"; }
-    else if (strcmp(a, "idle") == 0) { *color = t.muted; *label = "待命"; }
+    else if (strcmp(a, "idle") == 0) { *color = t.muted; *label = "閒置"; }
     else { *color = t.faint; *label = "休眠"; }
 }
 
