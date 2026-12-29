@@ -20,12 +20,15 @@
 #include "backlight.h"
 #include "bluetooth_screen/bluetooth_screen.h"
 #include "board.h"
+#include "camera_screen/camera_screen.h"
 #include "esp_app_desc.h"
 #include "font_awesome.h"
 #include "home_screen/home_screen.h"
 #include "network_screen/network_screen.h"
 #include "ota.h"
 #include "pocket/pocket_client.h"
+#include "pocket/pocket_events.h"
+#include "pocket/pocket_qr.h"
 #include "pocket/pocket_store.h"
 #include "pocket/pocket_theme.h"
 #include "pocket/pocket_watcher.h"
@@ -42,7 +45,7 @@ namespace {
 constexpr const char* TAG = "PocketScreen";
 
 enum View { kViewDashboard, kViewApprovals, kViewSessions, kViewDetail,
-            kViewSettings, kViewBluetooth };
+            kViewSettings, kViewBluetooth, kViewDiag };
 
 // ---- 全域 UI 狀態(只在 LVGL 執行緒 / 鎖內讀寫) -------------------------
 lv_obj_t* s_scr = nullptr;
@@ -73,6 +76,12 @@ std::vector<pocket::Approval> s_approvals;
 std::vector<pocket::SessionInfo> s_sessions;   // 全量 roster
 std::vector<pocket::CardInfo> s_cards;
 int s_pending_total = -1;
+pocket::UsageInfo s_usage;            // 額度快取(45s 節流)
+int64_t s_usage_ts_us = 0;
+lv_obj_t* s_qr_overlay = nullptr;     // 掃碼配對浮層
+lv_obj_t* s_spawn_overlay = nullptr;  // 模板開新線浮層
+std::string s_pair_token_override;    // QR 直接帶 token 時用
+std::vector<std::string> s_pair_hosts_override;  // QR hosts= 優先序
 int64_t s_last_sync_us = 0;
 bool s_bridge_ok = false;
 
@@ -97,6 +106,7 @@ void RebuildDetailCards();
 void StartRefresh();
 void ForceRefresh();
 void SwitchView(View v);
+void OnGoDiag(lv_event_t*);
 
 bool ScreenAlive() { return s_scr != nullptr && lv_screen_active() == s_scr; }
 
@@ -230,11 +240,21 @@ void SetPairButtonEnabled(bool enabled) {
 
 void PairWorkerTask(void*) {
     const std::string code = s_code_for_worker;
-    auto hosts = pocket::CandidateHosts();
+    const std::string token_override = s_pair_token_override;
+    // QR v2 帶 hosts= 清單時走它的優先序(家網→Tailscale→Funnel)
+    auto hosts = s_pair_hosts_override.empty() ? pocket::CandidateHosts()
+                                               : s_pair_hosts_override;
     pocket::ClaimResult last;
     for (const auto& host : hosts) {
         PostStatus("連線 " + host + " …", pocket::T().muted);
-        last = pocket::ClaimCode(host, code);
+        if (!token_override.empty()) {
+            // QR 直接帶 token:免 claim,逐候選驗證
+            last.ok = true;
+            last.token = token_override;
+            last.device_id = "claw4-qr";
+        } else {
+            last = pocket::ClaimCode(host, code);
+        }
         if (last.ok) {
             PostStatus("驗證 token …", pocket::T().muted);
             int st = pocket::AuthCheck(host, last.token);
@@ -244,6 +264,8 @@ void PairWorkerTask(void*) {
                 info.device_id = last.device_id;
                 info.host = host;
                 pocket::Save(info);
+                s_pair_token_override.clear();
+                s_pair_hosts_override.clear();
                 if (esp_lv_adapter_lock(-1) == ESP_OK) {
                     if (ScreenAlive()) {
                         BuildBody();
@@ -260,6 +282,8 @@ void PairWorkerTask(void*) {
         }
         if (last.status == 400 || last.status == 429) break;
     }
+    s_pair_token_override.clear();
+    s_pair_hosts_override.clear();
     PostStatus("配對失敗:" + last.error, pocket::T().danger);
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
         if (ScreenAlive()) SetPairButtonEnabled(true);
@@ -295,6 +319,94 @@ void OnPairClicked(lv_event_t*) {
 }
 
 // ---------------------------------------------------------------------------
+// QR 掃碼配對(pocket_qr + CameraScreen 外部預覽)
+// ---------------------------------------------------------------------------
+void CloseQrOverlay() {
+    if (s_qr_overlay != nullptr) {
+        pocketqr::Stop();
+        lv_obj_delete(s_qr_overlay);
+        s_qr_overlay = nullptr;
+    }
+}
+
+void StartPairWithPayload(const pocketqr::PairPayload& p) {
+    if (s_action_busy) return;
+    s_code_for_worker = p.code;
+    s_pair_token_override = p.token;
+    s_pair_hosts_override = p.hosts;
+    s_action_busy = true;
+    SetPairButtonEnabled(false);
+    if (s_status != nullptr) {
+        lv_label_set_text(s_status, "配對中…");
+        lv_obj_set_style_text_color(s_status, lv_color_hex(pocket::T().muted),
+                                    LV_PART_MAIN);
+    }
+    if (xTaskCreate(PairWorkerTask, "pocket_pair", 16384, nullptr, 5, nullptr) != pdPASS) {
+        s_action_busy = false;
+        SetPairButtonEnabled(true);
+    }
+}
+
+void OnQrDecoded(const char* text) {  // lv_async 上下文
+    auto p = pocketqr::ParsePairQr(text ? text : "");
+    CloseQrOverlay();
+    if (!ScreenAlive()) return;
+    if (!p.ok) {
+        if (s_status != nullptr) {
+            lv_label_set_text(s_status, "這不是 Pocket 配對 QR,再掃一次");
+            lv_obj_set_style_text_color(s_status, lv_color_hex(pocket::T().danger),
+                                        LV_PART_MAIN);
+        }
+        return;
+    }
+    if (s_ta != nullptr && !p.code.empty()) {
+        lv_textarea_set_text(s_ta, p.code.c_str());
+    }
+    StartPairWithPayload(p);
+}
+
+void OnQrCancelClicked(lv_event_t*) { CloseQrOverlay(); }
+
+void OnScanClicked(lv_event_t*) {
+    if (s_qr_overlay != nullptr || s_body == nullptr || s_action_busy) return;
+    const auto& t = pocket::T();
+    CameraScreen::PreviewBuffer pb;
+    if (!CameraScreen::PreparePreviewBuffer(&pb)) {
+        if (s_status != nullptr) lv_label_set_text(s_status, "相機緩衝配置失敗");
+        return;
+    }
+    s_qr_overlay = lv_obj_create(s_body);
+    lv_obj_set_size(s_qr_overlay, 720, 660);
+    lv_obj_align(s_qr_overlay, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_set_style_bg_color(s_qr_overlay, lv_color_hex(t.bg), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_qr_overlay, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_qr_overlay, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_qr_overlay, 0, LV_PART_MAIN);
+    lv_obj_remove_flag(s_qr_overlay, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t* canvas = lv_canvas_create(s_qr_overlay);
+    lv_canvas_set_buffer(canvas, pb.data, pb.width, pb.height,
+                         LV_COLOR_FORMAT_RGB888);
+    lv_obj_align(canvas, LV_ALIGN_TOP_MID, 0, 0);
+
+    lv_obj_t* hint = MakeLabel(s_qr_overlay, "對準桌面上的配對 QR(啟動約需 1 秒)",
+                               &font_puhui_20_4, t.muted);
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_LEFT, 24, -12);
+    lv_obj_t* cancel = MakeButton(s_qr_overlay, "取消", OnQrCancelClicked,
+                                  t.raised, t.text, 130, 52);
+    lv_obj_align(cancel, LV_ALIGN_BOTTOM_RIGHT, -24, -4);
+
+    if (!pocketqr::Start(canvas, OnQrDecoded)) {
+        CloseQrOverlay();
+        if (s_status != nullptr) {
+            lv_label_set_text(s_status, "相機還在收尾,等一秒再按");
+            lv_obj_set_style_text_color(s_status, lv_color_hex(t.warning),
+                                        LV_PART_MAIN);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 刷新(代數+60 秒接管;依視圖分流)
 // ---------------------------------------------------------------------------
 bool RefreshGenCurrent(void* arg) {
@@ -311,19 +423,60 @@ void MarkSync(bool ok) {
     if (ok) s_last_sync_us = esp_timer_get_time();
 }
 
-// 儀表板:一次抓 核准(前 5)+ roster
+// roster SSE 差分(SSE task 上下文呼叫;這裡自己拿 LVGL 鎖)。
+// first_full = 連線首包全量 → 整組替換。
+void ApplyRosterDiff(const std::vector<pocket::SessionInfo>& upserted,
+                     const std::vector<std::string>& removed, bool first_full) {
+    if (esp_lv_adapter_lock(200) != ESP_OK) return;  // UI 忙就放掉,下包再來
+    if (ScreenAlive()) {
+        if (first_full) {
+            s_sessions = upserted;
+        } else {
+            for (const auto& up : upserted) {
+                bool found = false;
+                for (auto& s : s_sessions) {
+                    if (s.id == up.id) { s = up; found = true; break; }
+                }
+                if (!found) s_sessions.push_back(up);
+            }
+            for (const auto& id : removed) {
+                for (auto it = s_sessions.begin(); it != s_sessions.end(); ++it) {
+                    if (it->id == id) { s_sessions.erase(it); break; }
+                }
+            }
+        }
+        MarkSync(true);
+        if (s_view == kViewDashboard) BuildBody();
+        else if (s_view == kViewSessions) RebuildSessionList();
+    }
+    esp_lv_adapter_unlock();
+}
+
+// 儀表板:核准 +(SSE 不健康時)roster + 額度(45s 節流)
 void RefreshDashboardTask(void* arg) {
     auto info = pocket::Load();
     auto a = pocket::ListPendingApprovals(info.host, info.token);
-    auto r = pocket::ListSessions(info.host, info.token);
+    const bool sse_ok = pocket::RosterSseHealthy();
+    pocket::SessionList r;
+    if (!sse_ok) r = pocket::ListSessions(info.host, info.token);
+    pocket::UsageInfo u;
+    bool got_usage = false;
+    if (esp_timer_get_time() - s_usage_ts_us > 45LL * 1000 * 1000) {
+        u = pocket::GetUsage(info.host, info.token);
+        got_usage = u.ok;
+    }
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
         if (RefreshGenCurrent(arg) && ScreenAlive() && s_view == kViewDashboard) {
-            MarkSync(a.ok && r.ok);
+            MarkSync(a.ok && (sse_ok || r.ok));
             if (a.ok) {
                 s_approvals = std::move(a.items);
                 s_pending_total = a.total;
             }
             if (r.ok) s_sessions = std::move(r.items);
+            if (got_usage) {
+                s_usage = u;
+                s_usage_ts_us = esp_timer_get_time();
+            }
             BuildBody();  // 儀表板整卡重繪(資料量小,直接重建)
         }
         esp_lv_adapter_unlock();
@@ -364,6 +517,18 @@ void RefreshApprovalsTask(void* arg) {
 }
 
 void RefreshRosterTask(void* arg) {
+    // SSE 門鈴健康時資料由它維護,這裡只重繪快取(零 HTTP)。
+    if (pocket::RosterSseHealthy()) {
+        if (esp_lv_adapter_lock(-1) == ESP_OK) {
+            if (RefreshGenCurrent(arg) && ScreenAlive() && s_view == kViewSessions) {
+                RebuildSessionList();
+            }
+            esp_lv_adapter_unlock();
+        }
+        FinishRefresh(arg);
+        vTaskDelete(nullptr);
+        return;
+    }
     auto info = pocket::Load();
     auto r = pocket::ListSessions(info.host, info.token);
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
@@ -386,6 +551,23 @@ void RefreshRosterTask(void* arg) {
 void RefreshCardsTask(void* arg) {
     auto info = pocket::Load();
     auto r = pocket::GetCards(info.host, info.token, s_detail_id, 8);
+    // 正在看 = 已讀:回報已讀游標(任一裝置讀過即全讀;30s 節流)。
+    if (r.ok) {
+        static std::string s_read_session;
+        static int64_t s_read_at_us = 0;
+        time_t now = time(nullptr);
+        struct tm tmv;
+        localtime_r(&now, &tmv);
+        if (tmv.tm_year + 1900 >= 2025 &&
+            (s_read_session != s_detail_id ||
+             esp_timer_get_time() - s_read_at_us > 30LL * 1000 * 1000)) {
+            std::string dev = info.device_id.empty() ? "claw4" : info.device_id;
+            pocket::PostRead(info.host, info.token, s_detail_id, dev,
+                             static_cast<double>(now));
+            s_read_session = s_detail_id;
+            s_read_at_us = esp_timer_get_time();
+        }
+    }
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
         if (RefreshGenCurrent(arg) && ScreenAlive() && s_view == kViewDetail) {
             MarkSync(r.ok);
@@ -415,7 +597,8 @@ void RefreshCardsTask(void* arg) {
 //  擋在 busy 檔後面,最長乾等 60 秒,看起來就是「一直載入中」。)
 void ForceRefresh() {
     // 設定/藍牙頁不碰 bridge。
-    if (s_view == kViewSettings || s_view == kViewBluetooth) return;
+    if (s_view == kViewSettings || s_view == kViewBluetooth ||
+        s_view == kViewDiag) return;
     // 在跑的任務 ≥2 就不再疊(16KB 棧+TLS 緩衝會把內部堆吃光,
     // 曾觀測到歷史最低 15KB);每個任務畫面前都會驗 s_view,舊結果
     // 不會畫錯視圖,輪詢稍後自然補上。
@@ -894,11 +1077,14 @@ void BuildUnpaired(lv_obj_t* body) {
 
     s_pair_btn = MakeButton(body, "開始配對", OnPairClicked, t.accent, t.on_accent, 280, 64);
     lv_obj_align(s_pair_btn, LV_ALIGN_TOP_LEFT, 32, 128);
+    lv_obj_t* scan_btn = MakeButton(body, "掃碼配對", OnScanClicked,
+                                    t.raised, t.text, 200, 64);
+    lv_obj_align(scan_btn, LV_ALIGN_TOP_LEFT, 328, 128);
 
     s_status = MakeLabel(body, "", &font_puhui_20_4, t.muted);
-    lv_obj_align(s_status, LV_ALIGN_TOP_LEFT, 336, 148);
+    lv_obj_align(s_status, LV_ALIGN_TOP_LEFT, 32, 206);
     lv_label_set_long_mode(s_status, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(s_status, 352);
+    lv_obj_set_width(s_status, 656);
 
     lv_obj_t* kb = lv_keyboard_create(body);
     lv_obj_set_size(kb, 720, 300);
@@ -1037,12 +1223,13 @@ void BuildDashboard(lv_obj_t* body) {
         if (tiles_shown >= 4) break;
         ++tiles_shown;
         const char* prov = prov_str.c_str();
-        int busy = 0, idle = 0, needs = 0;
+        int busy = 0, idle = 0, needs = 0, unread = 0;
         for (const auto& si : s_sessions) {
             if (si.provider != prov) continue;
             if (si.activity == "working") ++busy;
             else if (si.activity == "needs_input") ++needs;
             else ++idle;
+            if (si.unread) ++unread;
         }
 
         lv_obj_t* tile = lv_obj_create(grid);
@@ -1064,6 +1251,10 @@ void BuildDashboard(lv_obj_t* body) {
 
         lv_obj_t* dot = MakeDot(tile, 12, pocket::ProviderColor(prov, t));
         lv_obj_align(dot, LV_ALIGN_TOP_LEFT, 0, 6);
+        if (unread > 0) {  // Star Yellow 未讀點(手機讀過就會自動熄)
+            lv_obj_t* ud = MakeDot(tile, 12, t.amber);
+            lv_obj_align(ud, LV_ALIGN_TOP_RIGHT, 0, 6);
+        }
         lv_obj_t* name = MakeLabel(tile, pocket::ProviderName(prov), &font_puhui_20_4, t.text);
         lv_obj_align(name, LV_ALIGN_TOP_LEFT, 22, 0);
 
@@ -1097,25 +1288,69 @@ void BuildDashboard(lv_obj_t* body) {
         lv_obj_set_width(hint, 688);
     }
 
-    // 4) 系統健康(一列;主題/更新等工具都在設定頁)
+    // 4) 系統健康(兩列:bridge/同步 + 額度/taskboard)
     lv_obj_t* health = MakeCard(col, 688);
-    lv_obj_set_height(health, 72);
+    lv_obj_set_height(health, 104);
     lv_obj_t* bdot = MakeDot(health, 10, s_bridge_ok ? t.success : t.danger);
-    lv_obj_align(bdot, LV_ALIGN_LEFT_MID, 2, 0);
+    lv_obj_align(bdot, LV_ALIGN_TOP_LEFT, 2, 8);
     auto info = pocket::Load();
     std::string hostline = "Bridge · " + (info.host.empty() ? "未配對" : info.host);
     lv_obj_t* hl = MakeLabel(health, hostline.c_str(), &font_puhui_20_4, t.muted);
-    lv_obj_align(hl, LV_ALIGN_LEFT_MID, 24, 0);
+    lv_obj_align(hl, LV_ALIGN_TOP_LEFT, 24, 2);
     lv_label_set_long_mode(hl, LV_LABEL_LONG_DOT);
     lv_obj_set_width(hl, 440);
 
     std::string sync = "同步 --";
     if (s_last_sync_us > 0) {
         int secs = static_cast<int>((esp_timer_get_time() - s_last_sync_us) / 1000000);
-        sync = "同步 " + std::to_string(secs) + "s 前";
+        sync = pocket::RosterSseHealthy() ? "即時" : ("同步 " + std::to_string(secs) + "s 前");
     }
     lv_obj_t* sl = MakeLabel(health, sync.c_str(), &font_puhui_20_4, t.faint);
-    lv_obj_align(sl, LV_ALIGN_RIGHT_MID, -2, 0);
+    lv_obj_align(sl, LV_ALIGN_TOP_RIGHT, -2, 2);
+
+    // 第二列:Claude/Codex 額度(左)+ taskboard 計數(右)
+    std::string usage_line = "額度 --";
+    if (s_usage.ok) {
+        if (s_usage.claude_available && s_usage.claude_official &&
+            s_usage.five_hour.present) {
+            char ub[96];
+            if (s_usage.seven_day.present) {
+                snprintf(ub, sizeof(ub), "Claude 5h %d%% · 7d %d%%",
+                         static_cast<int>(s_usage.five_hour.used_percent + 0.5),
+                         static_cast<int>(s_usage.seven_day.used_percent + 0.5));
+            } else {
+                snprintf(ub, sizeof(ub), "Claude 5h %d%%",
+                         static_cast<int>(s_usage.five_hour.used_percent + 0.5));
+            }
+            usage_line = ub;
+        } else {
+            usage_line = "Claude 額度未同步";
+        }
+        if (s_usage.codex_available) {
+            char cb[32];
+            snprintf(cb, sizeof(cb), " · Codex %d%%",
+                     static_cast<int>(s_usage.codex_used_percent + 0.5));
+            usage_line += cb;
+        }
+    }
+    lv_obj_t* ul = MakeLabel(health, usage_line.c_str(), &font_puhui_20_4, t.muted);
+    lv_obj_align(ul, LV_ALIGN_BOTTOM_LEFT, 2, -2);
+    lv_label_set_long_mode(ul, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(ul, 380);
+
+    int tb_q = 0, tb_r = 0, tb_s = 0, tb_d = 0;
+    if (pocket::TaskboardCache(&tb_q, &tb_r, &tb_s, &tb_d)) {
+        char tb[72];
+        uint32_t tb_color = t.faint;
+        if (tb_s > 0) {
+            snprintf(tb, sizeof(tb), "卡住 %d · 執行 %d · 排隊 %d", tb_s, tb_r, tb_q);
+            tb_color = t.warning;
+        } else {
+            snprintf(tb, sizeof(tb), "執行 %d · 排隊 %d · 完成 %d", tb_r, tb_q, tb_d);
+        }
+        lv_obj_t* tl2 = MakeLabel(health, tb, &font_puhui_20_4, tb_color);
+        lv_obj_align(tl2, LV_ALIGN_BOTTOM_RIGHT, -2, -2);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1217,6 +1452,92 @@ void RebuildApprovalCards() {
 }
 
 // ---------------------------------------------------------------------------
+// 模板開新 Claude Code 線(POST /app/v2/cc2/{name},冪等)
+// ---------------------------------------------------------------------------
+struct SpawnTemplate {
+    const char* label;
+    const char* name;
+    const char* workdir;
+};
+constexpr SpawnTemplate kSpawnTemplates[] = {
+    {"快速差事(home)", "claw4-quick", "/Users/xcash"},
+    {"Studio OS", "claw4-studio", "/Users/xcash/apps/studio-os"},
+    {"Pocket Droid", "claw4-droid", "/Users/xcash/apps/pocket-android"},
+};
+std::string s_spawn_name, s_spawn_workdir;
+
+void CloseSpawnOverlay() {
+    if (s_spawn_overlay != nullptr) {
+        lv_obj_delete(s_spawn_overlay);
+        s_spawn_overlay = nullptr;
+    }
+}
+
+void SpawnWorkerTask(void*) {
+    auto info = pocket::Load();
+    std::string err;
+    int st = pocket::SpawnCc2(info.host, info.token, s_spawn_name,
+                              s_spawn_workdir, "auto", &err);
+    if (st == 200) PostStatus("已開 " + s_spawn_name + " ✓", pocket::T().success);
+    else PostStatus("開新失敗:" + err, pocket::T().danger);
+    s_action_busy = false;
+    vTaskDelay(pdMS_TO_TICKS(800));
+    StartRefresh();
+    vTaskDelete(nullptr);
+}
+
+void OnSpawnTemplateClicked(lv_event_t* e) {
+    uintptr_t idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(e));
+    if (idx >= sizeof(kSpawnTemplates) / sizeof(kSpawnTemplates[0])) return;
+    if (s_action_busy) return;
+    s_spawn_name = kSpawnTemplates[idx].name;
+    s_spawn_workdir = kSpawnTemplates[idx].workdir;
+    CloseSpawnOverlay();
+    s_action_busy = true;
+    if (s_status != nullptr) {
+        lv_label_set_text(s_status, "開新中…");
+        lv_obj_set_style_text_color(s_status, lv_color_hex(pocket::T().muted),
+                                    LV_PART_MAIN);
+    }
+    if (xTaskCreate(SpawnWorkerTask, "pocket_spawn", 16384, nullptr, 5, nullptr) !=
+        pdPASS) {
+        s_action_busy = false;
+    }
+}
+
+void OnSpawnCancelClicked(lv_event_t*) { CloseSpawnOverlay(); }
+
+void OnSpawnOpenClicked(lv_event_t*) {
+    if (s_spawn_overlay != nullptr || s_body == nullptr) return;
+    const auto& t = pocket::T();
+    s_spawn_overlay = lv_obj_create(s_body);
+    lv_obj_set_size(s_spawn_overlay, 720, 660);
+    lv_obj_align(s_spawn_overlay, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_set_style_bg_color(s_spawn_overlay, lv_color_hex(t.bg), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_spawn_overlay, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_spawn_overlay, 0, LV_PART_MAIN);
+    lv_obj_remove_flag(s_spawn_overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t* title = MakeLabel(s_spawn_overlay, "開新 Claude Code 線",
+                                &font_puhui_30_4, t.text);
+    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 24, 16);
+    int y = 84;
+    for (size_t i = 0; i < sizeof(kSpawnTemplates) / sizeof(kSpawnTemplates[0]);
+         ++i) {
+        lv_obj_t* btn = MakeButton(s_spawn_overlay, kSpawnTemplates[i].label,
+                                   OnSpawnTemplateClicked, t.raised, t.text,
+                                   560, 64, reinterpret_cast<void*>(i));
+        lv_obj_align(btn, LV_ALIGN_TOP_LEFT, 24, y);
+        lv_obj_t* wd = MakeLabel(s_spawn_overlay, kSpawnTemplates[i].workdir,
+                                 &font_puhui_20_4, t.faint);
+        lv_obj_align(wd, LV_ALIGN_TOP_LEFT, 32, y + 68);
+        y += 104;
+    }
+    lv_obj_t* cancel = MakeButton(s_spawn_overlay, "取消", OnSpawnCancelClicked,
+                                  t.raised, t.text, 130, 52);
+    lv_obj_align(cancel, LV_ALIGN_BOTTOM_RIGHT, -24, -12);
+}
+
+// ---------------------------------------------------------------------------
 // 視圖:某 provider 的 session 清單
 // ---------------------------------------------------------------------------
 void BuildSessionsView(lv_obj_t* parent) {
@@ -1224,6 +1545,11 @@ void BuildSessionsView(lv_obj_t* parent) {
     BuildViewHeader(parent, pocket::ProviderName(s_filter_provider.c_str()), OnGoDashboard);
     lv_obj_t* refresh_btn = MakeButton(parent, "重新整理", OnRefreshClicked, t.raised, t.text, 150, 48);
     lv_obj_align(refresh_btn, LV_ALIGN_TOP_RIGHT, -24, 0);
+    if (s_filter_provider == "cc2") {
+        lv_obj_t* spawn_btn = MakeButton(parent, "開新", OnSpawnOpenClicked,
+                                         t.accent, t.on_accent, 110, 48);
+        lv_obj_align(spawn_btn, LV_ALIGN_TOP_RIGHT, -186, 0);
+    }
 
     s_status = MakeLabel(parent, "", &font_puhui_20_4, t.muted);
     lv_obj_align(s_status, LV_ALIGN_TOP_LEFT, 32, 54);
@@ -1266,9 +1592,15 @@ void RebuildSessionList() {
         lv_obj_remove_flag(head, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_remove_flag(head, LV_OBJ_FLAG_CLICKABLE);
 
+        int name_x = 0;
+        if (s.unread) {
+            lv_obj_t* ud = MakeDot(head, 10, t.amber);
+            lv_obj_align(ud, LV_ALIGN_TOP_LEFT, 0, 8);
+            name_x = 18;
+        }
         lv_obj_t* name = MakeLabel(head, s.title.empty() ? s.id.c_str() : s.title.c_str(),
                                    &font_puhui_20_4, t.text);
-        lv_obj_align(name, LV_ALIGN_TOP_LEFT, 0, 0);
+        lv_obj_align(name, LV_ALIGN_TOP_LEFT, name_x, 0);
         lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
         lv_obj_set_width(name, 450);
 
@@ -1546,6 +1878,8 @@ void BuildSettingsView(lv_obj_t* parent) {
     lv_obj_set_width(hl2, 640);
     lv_obj_t* ota_btn = MakeButton(pk, "系統更新", OnOtaClicked, t.raised, t.text, 170, 52);
     lv_obj_align(ota_btn, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+    lv_obj_t* diag_btn = MakeButton(pk, "連線診斷", OnGoDiag, t.raised, t.text, 170, 52);
+    lv_obj_align(diag_btn, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_t* unpair_btn = MakeButton(pk, "解除配對", OnUnpairClicked,
                                       t.raised, t.danger, 170, 52);
     lv_obj_align(unpair_btn, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
@@ -1564,6 +1898,90 @@ void BuildSettingsView(lv_obj_t* parent) {
     s_status = MakeLabel(parent, "", &font_puhui_20_4, t.muted);
     lv_obj_align(s_status, LV_ALIGN_TOP_RIGHT, -24, 14);
 }
+
+// ---------------------------------------------------------------------------
+// 視圖:連線診斷(分段:WiFi → 主機 → 憑證 → 即時通道)
+// ---------------------------------------------------------------------------
+std::atomic<bool> s_diag_busy{false};
+
+void DiagAppend(const std::string& line, uint32_t color) {
+    if (esp_lv_adapter_lock(-1) != ESP_OK) return;
+    if (ScreenAlive() && s_view == kViewDiag && s_list != nullptr) {
+        lv_obj_t* lbl = MakeLabel(s_list, line.c_str(), &font_puhui_20_4, color);
+        lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(lbl, 640);
+    }
+    esp_lv_adapter_unlock();
+}
+
+void DiagTask(void*) {
+    const auto& t = pocket::T();
+    auto info = pocket::Load();
+    auto& wifi = WifiStation::GetInstance();
+    bool wifi_ok = wifi.IsConnected();
+    if (wifi_ok) {
+        DiagAppend("✓ WiFi " + wifi.GetSsid() + " · " +
+                       std::to_string(wifi.GetRssi()) + " dBm · " +
+                       wifi.GetIpAddress(),
+                   t.success);
+    } else {
+        DiagAppend("× WiFi 未連線 → 到設定挑網路", t.danger);
+    }
+    int ms = 0;
+    int hs = wifi_ok ? pocket::HealthProbe(info.host, &ms) : -1;
+    bool host_ok = (hs == 200);
+    if (host_ok) {
+        DiagAppend("✓ 主機可達(TLS+HTTP " + std::to_string(ms) + " ms)", t.success);
+    } else if (hs < 0) {
+        DiagAppend("× 連不上主機(DNS/TLS 層失敗)", t.danger);
+    } else {
+        DiagAppend("× 主機回 HTTP " + std::to_string(hs), t.danger);
+    }
+    bool auth_ok = false;
+    if (host_ok) {
+        int as = pocket::AuthCheck(info.host, info.token);
+        auth_ok = (as == 200);
+        if (auth_ok) DiagAppend("✓ 配對憑證有效", t.success);
+        else if (as == 401 || as == 403)
+            DiagAppend("× 憑證失效 → 解除配對後重新配對", t.danger);
+        else
+            DiagAppend("× 憑證檢查失敗 HTTP " + std::to_string(as), t.danger);
+    }
+    if (auth_ok) {
+        bool sse = pocket::ProbeSse(info.host, info.token, &ms);
+        if (sse) {
+            DiagAppend("✓ 即時通道通(" + std::to_string(ms) + " ms)", t.success);
+        } else {
+            DiagAppend("× 即時通道不通(tunnel 可能緩衝 SSE)→ 已退回輪詢",
+                       t.warning);
+        }
+        DiagAppend(sse ? "結論:一切正常"
+                       : "結論:功能可用,但更新會慢幾秒(輪詢模式)",
+                   t.text);
+    } else if (host_ok) {
+        DiagAppend("結論:網路通、憑證有問題 → 重新配對", t.text);
+    } else if (wifi_ok) {
+        DiagAppend("結論:WiFi 通但到不了主機 → 看 cashcamp 的 bridge 有沒有活著",
+                   t.text);
+    } else {
+        DiagAppend("結論:先把 WiFi 連上", t.text);
+    }
+    s_diag_busy = false;
+    vTaskDelete(nullptr);
+}
+
+void BuildDiagView(lv_obj_t* parent) {
+    BuildViewHeader(parent, "連線診斷", OnBackToSettings);
+    s_list = MakeListContainer(parent, 60, 592);
+    if (!s_diag_busy.exchange(true)) {
+        if (xTaskCreate(DiagTask, "pocket_diag", 12288, nullptr, 4, nullptr) !=
+            pdPASS) {
+            s_diag_busy = false;
+        }
+    }
+}
+
+void OnGoDiag(lv_event_t*) { SwitchView(kViewDiag); }
 
 // ---------------------------------------------------------------------------
 // 視圖:藍牙音訊(內嵌既有 BluetoothScreen 控制面板)
@@ -1690,6 +2108,8 @@ void BuildBody() {
     StopPollTimer();
     StopLoadingTimer();
     CloseInputOverlay();
+    CloseQrOverlay();
+    CloseSpawnOverlay();
     s_ta = nullptr;
     s_pair_btn = nullptr;
     s_status = nullptr;
@@ -1707,6 +2127,7 @@ void BuildBody() {
         case kViewDetail: BuildDetailView(s_body); break;
         case kViewSettings: BuildSettingsView(s_body); break;
         case kViewBluetooth: BuildBluetoothView(s_body); break;
+        case kViewDiag: BuildDiagView(s_body); break;
     }
     // 刷新由導航點(SwitchView/Create/配對成功)觸發;這裡只管畫面與輪詢,
     // 否則刷新任務回頭重繪時會再觸發刷新,形成循環。
@@ -1714,9 +2135,13 @@ void BuildBody() {
 }
 
 void OnSwipeBack() {
+    // 掃碼/開新浮層開著 → 右滑先關浮層
+    if (s_qr_overlay != nullptr) { CloseQrOverlay(); return; }
+    if (s_spawn_overlay != nullptr) { CloseSpawnOverlay(); return; }
     // 子視圖右滑 → 上一層;儀表板右滑 → 管理區(原桌面)
     if (s_view == kViewDetail) { SwitchView(kViewSessions); return; }
     if (s_view == kViewBluetooth) { SwitchView(kViewSettings); return; }
+    if (s_view == kViewDiag) { SwitchView(kViewSettings); return; }
     if (s_view == kViewSessions || s_view == kViewApprovals ||
         s_view == kViewSettings) { SwitchView(kViewDashboard); return; }
     lv_obj_t* old_scr = lv_screen_active();
@@ -1752,6 +2177,7 @@ lv_obj_t* PocketScreen::Create() {
         s_sb_timer = lv_timer_create(StatusBarTick, 1000, nullptr);
     }
     pocket::StartWatcher();
+    if (pocket::IsPaired()) pocket::StartRosterSse(ApplyRosterDiff);
     screen_attach_swipe_back(scr, OnSwipeBack);
     return scr;
 }
@@ -1762,6 +2188,8 @@ void PocketScreen::LifecycleCallback(screen_lifecycle_event_t event) {
     } else {
         ESP_LOGI(TAG, "unload");
         if (s_view == kViewBluetooth) BluetoothScreen::ResetUi();
+        pocketqr::Stop();
+        pocket::StopRosterSse();
         StopPollTimer();
         StopLoadingTimer();
         if (s_sb_timer != nullptr) {

@@ -56,4 +56,10 @@ public:
     static bool PreparePreviewBuffer(PreviewBuffer* out);
     static esp_err_t StartExternalPreview(lv_obj_t* canvas);
     static void StopExternalPreview();
+
+    // 掃碼等用:每渲染一幀後在相機 worker task 上回呼(RGB888、已裁切
+    // 720x600)。回呼必須快(複製/轉灰階即可),不得阻塞取流;
+    // sink=nullptr 取消。
+    using FrameSink = void (*)(const uint8_t* rgb888, int w, int h, void* ctx);
+    static void SetFrameSink(FrameSink sink, void* ctx);
 };

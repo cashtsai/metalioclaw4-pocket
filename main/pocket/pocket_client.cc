@@ -6,6 +6,7 @@
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "mbedtls/base64.h"
@@ -307,6 +308,17 @@ SessionList ListSessions(const std::string& base, const std::string& token) {
         s.title = gets("title");
         s.activity = gets("activity");
         s.summary = gets("last_turn_summary");
+        // read_state:{last_read_seq,last_read_ts,incoming_seq,incoming_ts,…}
+        // 任一裝置讀過即全讀(2026-07-12 拍板);incoming 超前 = 未讀。
+        cJSON* rs = cJSON_GetObjectItem(item, "read_state");
+        if (cJSON_IsObject(rs)) {
+            auto num = [&](const char* k) -> double {
+                cJSON* v = cJSON_GetObjectItem(rs, k);
+                return cJSON_IsNumber(v) ? v->valuedouble : 0;
+            };
+            s.unread = num("incoming_seq") > num("last_read_seq") ||
+                       num("incoming_ts") > num("last_read_ts") + 0.5;
+        }
         if (!s.id.empty()) out.items.push_back(std::move(s));
     }
     cJSON_Delete(root);
@@ -413,6 +425,50 @@ int SendVoiceInput(const std::string& base, const std::string& token,
                    const std::string& session_id, const uint8_t* wav,
                    size_t wav_len, bool* queued, std::string* err,
                    std::string* transcript) {
+    // 主路:raw 上傳(免 base64、免大 JSON)→ path 附件走 input。
+    // raw 失敗(舊 bridge 404 等)才退回 data URI 老路。
+    {
+        char fname[48];
+        snprintf(fname, sizeof(fname), "voice-%08lx.wav",
+                 (unsigned long)esp_log_timestamp());
+        std::string att_json, up_err;
+        int up = UploadRaw(base, token, wav, wav_len, fname, "audio",
+                           "audio/wav", &att_json, &up_err);
+        if (up == 200 && !att_json.empty()) {
+            char cid[16];
+            snprintf(cid, sizeof(cid), "%08lx", (unsigned long)esp_log_timestamp());
+            std::string body = "{\"content\":\"\",\"stt_lang\":\"zh-Hant\","
+                               "\"client_id\":\"claw4v-";
+            body += cid;
+            body += "\",\"attachments\":[";
+            body += att_json;  // 伺服器回的 attachment 原樣塞回(path 款零拷貝)
+            body += "]}";
+            const std::string url = base + "/app/v2/sessions/" + session_id + "/input";
+            std::string resp;
+            int status = DoRequest(HTTP_METHOD_POST, url, token, &body, &resp, 120000);
+            ESP_LOGI(TAG, "voice raw-input -> %d body=%.160s", status, resp.c_str());
+            if (status == 200) {
+                cJSON* root = cJSON_Parse(resp.c_str());
+                if (root != nullptr) {
+                    if (queued != nullptr) {
+                        *queued = cJSON_IsTrue(cJSON_GetObjectItem(root, "queued"));
+                    }
+                    if (transcript != nullptr) {
+                        cJSON* content = cJSON_GetObjectItem(root, "content");
+                        if (cJSON_IsString(content)) *transcript = content->valuestring;
+                    }
+                    cJSON_Delete(root);
+                }
+                return status;
+            }
+            if (err != nullptr) {
+                *err = status < 0 ? ("連不上 " + base) : JsonDetail(resp, status);
+            }
+            return status;
+        }
+        ESP_LOGW(TAG, "raw upload unavailable (%d %s), fallback to data URI",
+                 up, up_err.c_str());
+    }
     // base64(mbedtls)→ data URI。大塊配置走 malloc(此板大配置落 PSRAM)。
     size_t b64_need = 0;
     mbedtls_base64_encode(nullptr, 0, &b64_need, wav, wav_len);
@@ -459,6 +515,189 @@ int SendVoiceInput(const std::string& base, const std::string& token,
         }
     } else if (err != nullptr) {
         *err = status < 0 ? ("連不上 " + base) : JsonDetail(resp, status);
+    }
+    return status;
+}
+
+// 原始 bytes 上傳:獨立連線(不佔共用 keep-alive 連線與互斥鎖;
+// 上傳少見且耗時,握手成本可接受)。
+int UploadRaw(const std::string& base, const std::string& token,
+              const uint8_t* data, size_t len, const std::string& filename,
+              const std::string& kind, const std::string& mime,
+              std::string* attachment_json, std::string* err) {
+    const std::string url = base + "/app/v1/uploads/raw";
+    esp_http_client_config_t cfg = {};
+    cfg.url = url.c_str();
+    cfg.timeout_ms = 60000;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.buffer_size = 2048;
+    cfg.buffer_size_tx = 4096;
+    esp_http_client_handle_t h = esp_http_client_init(&cfg);
+    if (h == nullptr) {
+        if (err) *err = "client init 失敗";
+        return -1;
+    }
+    esp_http_client_set_method(h, HTTP_METHOD_POST);
+    std::string bearer = "Bearer " + token;
+    esp_http_client_set_header(h, "Authorization", bearer.c_str());
+    {
+        size_t need = 0;
+        mbedtls_base64_encode(nullptr, 0, &need,
+                              reinterpret_cast<const unsigned char*>(filename.data()),
+                              filename.size());
+        std::string fb64(need, '\0');
+        size_t olen = 0;
+        mbedtls_base64_encode(reinterpret_cast<unsigned char*>(&fb64[0]), fb64.size(),
+                              &olen,
+                              reinterpret_cast<const unsigned char*>(filename.data()),
+                              filename.size());
+        fb64.resize(olen);
+        esp_http_client_set_header(h, "x-pocket-filename-b64", fb64.c_str());
+    }
+    esp_http_client_set_header(h, "x-pocket-kind", kind.c_str());
+    esp_http_client_set_header(h, "x-pocket-mime", mime.c_str());
+    esp_http_client_set_header(h, "Content-Type", mime.c_str());
+    int status = -1;
+    std::string resp;
+    if (esp_http_client_open(h, len) == ESP_OK) {
+        size_t off = 0;
+        bool wok = true;
+        while (off < len) {
+            int n = esp_http_client_write(h, reinterpret_cast<const char*>(data) + off,
+                                          len - off);
+            if (n <= 0) { wok = false; break; }
+            off += static_cast<size_t>(n);
+        }
+        if (wok && esp_http_client_fetch_headers(h) >= 0) {
+            status = esp_http_client_get_status_code(h);
+            char chunk[1024];
+            int n;
+            while ((n = esp_http_client_read(h, chunk, sizeof(chunk))) > 0) {
+                resp.append(chunk, static_cast<size_t>(n));
+            }
+        }
+    }
+    esp_http_client_cleanup(h);
+    ESP_LOGI(TAG, "upload raw %u B -> %d", static_cast<unsigned>(len), status);
+    if (status == 200 && attachment_json != nullptr) {
+        cJSON* root = cJSON_Parse(resp.c_str());
+        if (root != nullptr) {
+            cJSON* att = cJSON_GetObjectItem(root, "attachment");
+            if (cJSON_IsObject(att)) {
+                char* s = cJSON_PrintUnformatted(att);
+                if (s != nullptr) {
+                    attachment_json->assign(s);
+                    cJSON_free(s);
+                }
+            }
+            cJSON_Delete(root);
+        }
+        if (attachment_json->empty()) {
+            status = -2;
+            if (err) *err = "回應缺 attachment";
+        }
+    } else if (status != 200 && err != nullptr) {
+        *err = status < 0 ? ("連不上 " + base) : JsonDetail(resp, status);
+    }
+    return status;
+}
+
+UsageInfo GetUsage(const std::string& base, const std::string& token) {
+    UsageInfo out;
+    std::string resp;
+    out.status = AuthedGet(token, base + "/app/v1/usage", &resp);
+    if (out.status != 200) return out;
+    cJSON* root = cJSON_Parse(resp.c_str());
+    if (root == nullptr) return out;
+    cJSON* cl = cJSON_GetObjectItem(root, "claude");
+    if (cJSON_IsObject(cl)) {
+        out.claude_available = cJSON_IsTrue(cJSON_GetObjectItem(cl, "available"));
+        out.claude_official = cJSON_IsTrue(cJSON_GetObjectItem(cl, "official_synced"));
+        auto win = [&](const char* k, UsageWindow* w) {
+            cJSON* o = cJSON_GetObjectItem(cl, k);
+            if (!cJSON_IsObject(o)) return;
+            cJSON* up = cJSON_GetObjectItem(o, "used_percent");
+            cJSON* ra = cJSON_GetObjectItem(o, "reset_at");
+            if (cJSON_IsNumber(up)) {
+                w->present = true;
+                w->used_percent = up->valuedouble;
+            }
+            if (cJSON_IsString(ra)) w->reset_at = ra->valuestring;
+        };
+        win("five_hour", &out.five_hour);
+        win("seven_day", &out.seven_day);
+    }
+    cJSON* cx = cJSON_GetObjectItem(root, "codex");
+    if (cJSON_IsObject(cx)) {
+        out.codex_available = cJSON_IsTrue(cJSON_GetObjectItem(cx, "available"));
+        cJSON* up = cJSON_GetObjectItem(cx, "used_percent");
+        if (cJSON_IsNumber(up)) out.codex_used_percent = up->valuedouble;
+    }
+    cJSON_Delete(root);
+    out.ok = true;
+    return out;
+}
+
+TaskboardCounts GetTaskboard(const std::string& base, const std::string& token) {
+    TaskboardCounts out;
+    std::string resp;
+    out.status = AuthedGet(token, base + "/app/v2/taskboard", &resp);
+    if (out.status != 200) return out;
+    cJSON* root = cJSON_Parse(resp.c_str());
+    if (root == nullptr) return out;
+    cJSON* counts = cJSON_GetObjectItem(root, "counts");
+    if (cJSON_IsObject(counts)) {
+        auto gi = [&](const char* k) -> int {
+            cJSON* v = cJSON_GetObjectItem(counts, k);
+            return cJSON_IsNumber(v) ? v->valueint : 0;
+        };
+        out.queued = gi("queued");
+        out.running = gi("running");
+        out.stuck = gi("stuck");
+        out.done = gi("done");
+        out.ok = true;
+    }
+    cJSON_Delete(root);
+    return out;
+}
+
+int PostRead(const std::string& base, const std::string& token,
+             const std::string& session_id, const std::string& device_id,
+             double last_read_ts) {
+    char ts[32];
+    snprintf(ts, sizeof(ts), "%.3f", last_read_ts);
+    std::string body = "{\"session\":\"" + JsonEscape(session_id) +
+                       "\",\"device_id\":\"" + JsonEscape(device_id) +
+                       "\",\"last_read_ts\":" + ts + "}";
+    std::string resp;
+    int status = AuthedPostJson(token, base + "/app/v2/read", std::move(body), &resp);
+    ESP_LOGI(TAG, "post read %s -> %d", session_id.c_str(), status);
+    return status;
+}
+
+int SpawnCc2(const std::string& base, const std::string& token,
+             const std::string& name, const std::string& workdir,
+             const std::string& permission_mode, std::string* err) {
+    std::string body = "{\"workdir\":\"" + JsonEscape(workdir) +
+                       "\",\"permission_mode\":\"" + JsonEscape(permission_mode) +
+                       "\"}";
+    std::string resp;
+    int status = AuthedPostJson(token, base + "/app/v2/cc2/" + name,
+                                std::move(body), &resp);
+    ESP_LOGI(TAG, "spawn cc2 %s -> %d", name.c_str(), status);
+    if (status != 200 && err != nullptr) {
+        if (status == 404) *err = "bridge 未開 CC_SDK(或版本太舊)";
+        else *err = status < 0 ? ("連不上 " + base) : JsonDetail(resp, status);
+    }
+    return status;
+}
+
+int HealthProbe(const std::string& base, int* latency_ms) {
+    int64_t t0 = esp_timer_get_time();
+    int status = DoRequest(HTTP_METHOD_GET, base + "/health", "", nullptr,
+                           nullptr, 6000);
+    if (latency_ms != nullptr) {
+        *latency_ms = static_cast<int>((esp_timer_get_time() - t0) / 1000);
     }
     return status;
 }

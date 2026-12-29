@@ -68,6 +68,7 @@ struct SessionInfo {
     std::string title;
     std::string activity;  // needs_input|dead|working|completed|idle|dormant
     std::string summary;   // last_turn_summary
+    bool unread = false;   // roster.read_state:incoming > last_read
 };
 
 struct SessionList {
@@ -117,5 +118,61 @@ int SendVoiceInput(const std::string& base, const std::string& token,
                    const std::string& session_id, const uint8_t* wav,
                    size_t wav_len, bool* queued, std::string* err,
                    std::string* transcript);
+
+// ---- 第二波(2026-12-29):額度 / taskboard / 已讀 / 開新線 / 診斷 ----
+
+struct UsageWindow {
+    bool present = false;
+    double used_percent = 0;
+    std::string reset_at;  // ISO8601,顯示用
+};
+
+struct UsageInfo {
+    bool ok = false;
+    int status = 0;
+    // claude(official_synced=false 時百分比不可信,UI 顯「未同步」)
+    bool claude_available = false;
+    bool claude_official = false;
+    UsageWindow five_hour;
+    UsageWindow seven_day;
+    // codex
+    bool codex_available = false;
+    double codex_used_percent = 0;
+};
+
+// GET {base}/app/v1/usage(伺服器 10s 快取;客戶端 45s 節流由呼叫方負責)
+UsageInfo GetUsage(const std::string& base, const std::string& token);
+
+struct TaskboardCounts {
+    bool ok = false;
+    int status = 0;
+    int queued = 0, running = 0, stuck = 0, done = 0;
+};
+
+// GET {base}/app/v2/taskboard(六源聚合,單源失敗自動降級不 500)
+TaskboardCounts GetTaskboard(const std::string& base, const std::string& token);
+
+// POST {base}/app/v2/read {session, device_id, last_read_ts}
+// 任一裝置讀過即全讀;只進不退、冪等。回 HTTP 狀態碼。
+int PostRead(const std::string& base, const std::string& token,
+             const std::string& session_id, const std::string& device_id,
+             double last_read_ts);
+
+// POST {base}/app/v1/uploads/raw(原始 bytes,免 base64)
+// 成功回 200 並填 attachment_json = {"kind":...,"filename":...,"mime":...,
+// "path":...}(原樣塞進 input attachments 用)。
+int UploadRaw(const std::string& base, const std::string& token,
+              const uint8_t* data, size_t len, const std::string& filename,
+              const std::string& kind, const std::string& mime,
+              std::string* attachment_json, std::string* err);
+
+// POST {base}/app/v2/cc2/{name} {workdir, permission_mode}(冪等)
+// 回 HTTP 狀態碼;404=CC_SDK 未開,err 填人話。
+int SpawnCc2(const std::string& base, const std::string& token,
+             const std::string& name, const std::string& workdir,
+             const std::string& permission_mode, std::string* err);
+
+// GET {base}/health(無認證)。回 HTTP 狀態碼,latency_ms 填耗時。
+int HealthProbe(const std::string& base, int* latency_ms);
 
 }  // namespace pocket

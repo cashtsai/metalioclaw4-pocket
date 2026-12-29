@@ -154,6 +154,10 @@ char s_viewer_posix_path[kMaxNameLen + 16] = {};
 // 反复申请 1.3 MB 的 PSRAM。摄像头采集任务直接覆写这个缓冲。
 uint8_t* s_canvas_buf = nullptr;
 lv_obj_t* s_external_canvas = nullptr;
+// 外部 frame sink(掃碼用):worker 每渲染一幀後回呼。指標成對讀寫,
+// 只在 LVGL 執行緒設定、worker 讀取;先讀 sink 再讀 ctx 的順序無害。
+volatile CameraScreen::FrameSink s_frame_sink = nullptr;
+void* volatile s_frame_sink_ctx = nullptr;
 
 // 拍照冻结标志：true 时摄像头任务暂停刷新画面（屏幕显示最后一帧 = 照片）
 volatile bool s_photo_frozen = false;
@@ -1068,6 +1072,12 @@ void camera_worker_task(void* /*arg*/) {
                     esp_lv_adapter_unlock();
                 }
 
+                CameraScreen::FrameSink sink = s_frame_sink;
+                if (sink != nullptr) {
+                    sink(s_canvas_buf, kCameraAreaW, kCameraAreaH,
+                         s_frame_sink_ctx);
+                }
+
                 frame_count++;
                 int64_t now = esp_timer_get_time();
                 if (now - fps_start >= 5LL * 1000 * 1000) {
@@ -1450,6 +1460,11 @@ esp_err_t CameraScreen::StartExternalPreview(lv_obj_t* canvas) {
     s_photo_frozen    = false;
     s_frame_interval  = 2;
     return start_camera_worker();
+}
+
+void CameraScreen::SetFrameSink(FrameSink sink, void* ctx) {
+    s_frame_sink_ctx = ctx;
+    s_frame_sink = sink;
 }
 
 void CameraScreen::StopExternalPreview() {
