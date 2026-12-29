@@ -51,6 +51,7 @@ lv_obj_t* s_pair_btn = nullptr;
 lv_obj_t* s_list = nullptr;         // 目前視圖清單容器
 lv_obj_t* s_input_overlay = nullptr;
 lv_timer_t* s_poll_timer = nullptr;
+lv_timer_t* s_loading_timer = nullptr;  // 1.5s 載入提示門檻(CIS 弱資訊態)
 // 狀態列元件
 lv_obj_t* s_sb_time = nullptr;
 lv_obj_t* s_sb_batt = nullptr;
@@ -149,6 +150,27 @@ lv_obj_t* MakeCard(lv_obj_t* parent, int w) {
     lv_obj_set_style_shadow_width(card, 0, LV_PART_MAIN);
     lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
     return card;
+}
+
+// 狀態膠囊(CIS:tray 底 92% + 1px 相位框 35% + 正圓角 + pad 12/6)。
+// 閒置/休眠不畫(「閒置不畫」原則由呼叫方把關)。
+lv_obj_t* MakeStatusCapsule(lv_obj_t* parent, uint32_t color, const char* text) {
+    const auto& t = pocket::T();
+    lv_obj_t* cap = lv_obj_create(parent);
+    lv_obj_set_size(cap, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(cap, lv_color_hex(t.tray), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(cap, 235, LV_PART_MAIN);
+    lv_obj_set_style_border_color(cap, lv_color_hex(color), LV_PART_MAIN);
+    lv_obj_set_style_border_width(cap, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_opa(cap, 90, LV_PART_MAIN);
+    lv_obj_set_style_radius(cap, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(cap, 12, LV_PART_MAIN);
+    lv_obj_set_style_pad_ver(cap, 6, LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(cap, 0, LV_PART_MAIN);
+    lv_obj_remove_flag(cap, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(cap, LV_OBJ_FLAG_CLICKABLE);
+    MakeLabel(cap, text, &font_puhui_20_4, color);
+    return cap;
 }
 
 // 左緣 3px 相位條(CIS:強調不加寬框、不鋪紅底,用左條)。
@@ -326,7 +348,7 @@ void RefreshApprovalsTask(void* arg) {
                         LV_PART_MAIN);
                 }
             } else if (s_status != nullptr) {
-                lv_label_set_text(s_status, ("更新失敗:" + r.error).c_str());
+                lv_label_set_text(s_status, ("更新失敗:" + r.error + " · 點這裡重試").c_str());
                 lv_obj_set_style_text_color(s_status, lv_color_hex(pocket::T().danger), LV_PART_MAIN);
             }
         }
@@ -346,7 +368,7 @@ void RefreshRosterTask(void* arg) {
                 s_sessions = std::move(r.items);
                 RebuildSessionList();
             } else if (s_status != nullptr) {
-                lv_label_set_text(s_status, ("更新失敗:" + r.error).c_str());
+                lv_label_set_text(s_status, ("更新失敗:" + r.error + " · 點這裡重試").c_str());
                 lv_obj_set_style_text_color(s_status, lv_color_hex(pocket::T().danger), LV_PART_MAIN);
             }
         }
@@ -373,7 +395,7 @@ void RefreshCardsTask(void* arg) {
                         LV_PART_MAIN);
                 }
             } else if (s_status != nullptr) {
-                lv_label_set_text(s_status, ("載入失敗:" + r.error).c_str());
+                lv_label_set_text(s_status, ("載入失敗:" + r.error + " · 點這裡重試").c_str());
                 lv_obj_set_style_text_color(s_status, lv_color_hex(pocket::T().danger), LV_PART_MAIN);
             }
         }
@@ -413,9 +435,42 @@ void StartRefresh() {
 }
 
 void OnRefreshClicked(lv_event_t*) { ForceRefresh(); }
+void OnStatusClicked(lv_event_t*) { ForceRefresh(); }  // 錯誤留痕 → 點一下重試
 void PollTimerCb(lv_timer_t*) {
     if (!pocket::IsPaired()) return;
     StartRefresh();
+}
+
+// 狀態文字可點 = 每個錯誤畫面的「重試」出口(CIS:壞狀態必有下一步)。
+void MakeStatusRetryable() {
+    if (s_status == nullptr) return;
+    lv_obj_add_flag(s_status, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_status, OnStatusClicked, LV_EVENT_CLICKED, nullptr);
+}
+
+// CIS 弱資訊態門檻:請求發出 1.5 秒內不顯示「載入中…」,避免每次都閃。
+void LoadingHintCb(lv_timer_t*) {
+    s_loading_timer = nullptr;  // repeat_count=1,LVGL 會自刪
+    if (!ScreenAlive() || s_status == nullptr) return;
+    const char* cur = lv_label_get_text(s_status);
+    if (s_refresh_busy && (cur == nullptr || cur[0] == '\0')) {
+        lv_label_set_text(s_status, "載入中…");
+        lv_obj_set_style_text_color(s_status, lv_color_hex(pocket::T().muted),
+                                    LV_PART_MAIN);
+    }
+}
+
+void StopLoadingTimer() {
+    if (s_loading_timer != nullptr) {
+        lv_timer_delete(s_loading_timer);
+        s_loading_timer = nullptr;
+    }
+}
+
+void ArmLoadingHint() {
+    StopLoadingTimer();
+    s_loading_timer = lv_timer_create(LoadingHintCb, 1500, nullptr);
+    lv_timer_set_repeat_count(s_loading_timer, 1);
 }
 
 void StopPollTimer() {
@@ -1033,10 +1088,12 @@ void BuildApprovalsView(lv_obj_t* parent) {
     lv_obj_t* refresh_btn = MakeButton(parent, "重新整理", OnRefreshClicked, t.raised, t.text, 150, 48);
     lv_obj_align(refresh_btn, LV_ALIGN_TOP_RIGHT, -24, 0);
 
-    s_status = MakeLabel(parent, "載入中…", &font_puhui_20_4, t.muted);
+    s_status = MakeLabel(parent, "", &font_puhui_20_4, t.muted);
     lv_obj_align(s_status, LV_ALIGN_TOP_LEFT, 32, 54);
     lv_label_set_long_mode(s_status, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(s_status, 640);
+    MakeStatusRetryable();
+    ArmLoadingHint();
 
     s_list = MakeListContainer(parent, 94, 556);
     RebuildApprovalCards();
@@ -1133,6 +1190,7 @@ void BuildSessionsView(lv_obj_t* parent) {
     lv_obj_align(s_status, LV_ALIGN_TOP_LEFT, 32, 54);
     lv_label_set_long_mode(s_status, LV_LABEL_LONG_DOT);
     lv_obj_set_width(s_status, 640);
+    MakeStatusRetryable();
 
     s_list = MakeListContainer(parent, 94, 556);
     RebuildSessionList();
@@ -1173,10 +1231,13 @@ void RebuildSessionList() {
                                    &font_puhui_20_4, t.text);
         lv_obj_align(name, LV_ALIGN_TOP_LEFT, 0, 0);
         lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(name, 500);
+        lv_obj_set_width(name, 450);
 
-        lv_obj_t* act = MakeLabel(head, act_label, &font_puhui_20_4, act_color);
-        lv_obj_align(act, LV_ALIGN_TOP_RIGHT, 0, 0);
+        // CIS 狀態膠囊;「閒置不畫」:idle/休眠不顯示任何狀態件。
+        if (s.activity != "idle" && s.activity != "dormant" && !s.activity.empty()) {
+            lv_obj_t* cap = MakeStatusCapsule(head, act_color, act_label);
+            lv_obj_align(cap, LV_ALIGN_TOP_RIGHT, 0, -4);
+        }
 
         if (!s.summary.empty()) {
             lv_obj_t* sum = MakeLabel(card, s.summary.c_str(), &font_puhui_20_4, t.muted);
@@ -1211,10 +1272,12 @@ void BuildDetailView(lv_obj_t* parent) {
     lv_obj_set_style_bg_opa(stop_btn, 31, LV_PART_MAIN);  // CIS deny 型:danger 12% 淡底
     lv_obj_align(stop_btn, LV_ALIGN_TOP_RIGHT, -24, 0);
 
-    s_status = MakeLabel(parent, "載入中…", &font_puhui_20_4, t.muted);
+    s_status = MakeLabel(parent, "", &font_puhui_20_4, t.muted);
     lv_obj_align(s_status, LV_ALIGN_TOP_LEFT, 32, 54);
     lv_label_set_long_mode(s_status, LV_LABEL_LONG_DOT);
     lv_obj_set_width(s_status, 640);
+    MakeStatusRetryable();
+    ArmLoadingHint();
 
     s_list = MakeListContainer(parent, 94, 478);
 
@@ -1527,6 +1590,7 @@ void BuildStatusBar(lv_obj_t* scr) {
 void BuildBody() {
     if (s_body == nullptr) return;
     StopPollTimer();
+    StopLoadingTimer();
     CloseInputOverlay();
     s_ta = nullptr;
     s_pair_btn = nullptr;
@@ -1601,6 +1665,7 @@ void PocketScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         ESP_LOGI(TAG, "unload");
         if (s_view == kViewBluetooth) BluetoothScreen::ResetUi();
         StopPollTimer();
+        StopLoadingTimer();
         if (s_sb_timer != nullptr) {
             lv_timer_delete(s_sb_timer);
             s_sb_timer = nullptr;
