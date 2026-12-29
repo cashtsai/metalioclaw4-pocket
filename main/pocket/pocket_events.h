@@ -21,6 +21,7 @@ using RosterDiffCb = void (*)(const std::vector<SessionInfo>& upserted,
 
 void StartRosterSse(RosterDiffCb cb);  // 冪等;未配對時自然連不上並退避
 void StopRosterSse();                  // 收尾由 task 自行完成(非同步)
+void KickRosterSse();                  // 清退避、立即重連(WiFi 剛連上時用)
 bool RosterSseHealthy();               // 10 秒內有收到任何 byte(含 keepalive)
 
 // SSE 通路探針:GET /app/v2/sessions/_/events?profile=probe,

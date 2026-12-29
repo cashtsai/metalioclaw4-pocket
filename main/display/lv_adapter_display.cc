@@ -189,7 +189,7 @@ void LVAdapterDisplay::SetupUI() {
 
             lv_timer_delete(t);
         },
-        2000, nullptr);
+        800, nullptr);  // 開機圖 2000→800ms:它只是在網路等待前面白白疊時間
     lv_timer_set_repeat_count(timer, 1);
 }
 

@@ -7,8 +7,10 @@
 #include <string>
 #include <vector>
 
+#include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_netif.h"
 #include "esp_lv_adapter.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -71,6 +73,47 @@ lv_timer_t* s_sb_timer = nullptr;
 // 儀表板元件(1 秒 tick 更新)
 lv_obj_t* s_dash_clock = nullptr;
 
+// 儀表板原地更新用的控制代碼:資料刷新只動字和顏色,不整頁重蓋
+// (閃爍、吃掉點擊、重置捲動的禍源)。結構變了(磚組、審核卡版型、
+// 配對狀態、主題)才 fallback 回 BuildBody。
+struct DashTileH {
+    std::string prov;
+    lv_obj_t* tile = nullptr;
+    lv_obj_t* strip = nullptr;   // 左緣相位條(常駐,hidden 切換)
+    lv_obj_t* udot = nullptr;    // 未讀點(常駐,hidden 切換)
+    lv_obj_t* word = nullptr;    // 狀態大字
+    lv_obj_t* counts = nullptr;  // 計數列
+};
+struct DashHandles {
+    lv_obj_t* hero_lbl = nullptr;
+    lv_obj_t* appr_badge_cnt = nullptr;  // 琥珀徽章數字(variant 1 才有)
+    int appr_variant = -9;               // 1 = pending>0 版型,0 = 無待審版型
+    DashTileH tiles[4];
+    int tile_n = 0;
+    lv_obj_t* bdot = nullptr;
+    lv_obj_t* sync_lbl = nullptr;
+    lv_obj_t* usage_lbl = nullptr;
+    lv_obj_t* tb_lbl = nullptr;
+};
+DashHandles s_dash;
+
+// 開機快照(上次已知狀態;活資料到了就不再用)
+pocket::DashSnapshot s_snap;
+bool s_snap_in_use = false;
+
+// 熄屏休眠時 SSE 差分不重繪,醒來補一次
+std::atomic<bool> s_dash_dirty{false};
+
+// 輪詢退避(檔案級,WiFi 連上事件要能歸零)
+uint8_t s_poll_skip = 0;
+uint8_t s_poll_backoff = 0;
+
+// 接力面卡片內容指紋:沒變就不重建(detail 10-80 張卡,重建很貴)
+std::string s_cards_key;
+// 清單視圖內容指紋(保捲動、保點擊)
+std::string s_appr_key;
+std::string s_sess_key;
+
 View s_view = kViewDashboard;
 std::string s_filter_provider;      // kViewSessions 顯示哪個 provider
 std::string s_detail_id;
@@ -105,6 +148,8 @@ std::atomic<bool> s_rec_active{false};
 bool s_dimmed = false;
 
 void BuildBody();
+void UpdateDashboard();  // 原地更新優先,結構變更才重建
+void ForceRefresh();
 void RebuildApprovalCards();
 void RebuildSessionList();
 void RebuildDetailCards();
@@ -428,6 +473,166 @@ void MarkSync(bool ok) {
     if (ok) s_last_sync_us = esp_timer_get_time();
 }
 
+struct ProvCounts { int busy = 0, idle = 0, needs = 0, unread = 0; };
+
+// 活資料優先;還沒有活資料時用開機快照(s_snap_in_use)。
+ProvCounts CountProv(const char* prov) {
+    ProvCounts c;
+    if (!s_sessions.empty()) {
+        for (const auto& si : s_sessions) {
+            if (si.provider != prov) continue;
+            if (si.activity == "working") ++c.busy;
+            else if (si.activity == "needs_input") ++c.needs;
+            else ++c.idle;
+            if (si.unread) ++c.unread;
+        }
+    } else if (s_snap_in_use) {
+        for (const auto& pr : s_snap.provs) {
+            if (pr.prov == prov) {
+                c.busy = pr.working; c.needs = pr.needs; c.idle = pr.idle;
+                c.unread = pr.unread ? 1 : 0;
+                break;
+            }
+        }
+    }
+    return c;
+}
+
+// 「有沒有任何可畫的資料」:活資料或快照
+bool DashHasData() {
+    return s_last_sync_us > 0 || !s_sessions.empty() || s_snap_in_use;
+}
+
+void ComputeHero(char* buf, size_t n, uint32_t* color) {
+    const auto& t = pocket::T();
+    int hero_working = 0, hero_needs = 0;
+    if (!s_sessions.empty()) {
+        for (const auto& si : s_sessions) {
+            if (si.activity == "working") ++hero_working;
+            else if (si.activity == "needs_input") ++hero_needs;
+        }
+    } else if (s_snap_in_use) {
+        for (const auto& pr : s_snap.provs) {
+            hero_working += pr.working;
+            hero_needs += pr.needs;
+        }
+    }
+    *color = t.text;
+    // 優先序照 CIS:審批(琥珀)> 等待你回應(靛)> 執行中 > 閒置。
+    if (!s_bridge_ok && !DashHasData()) {
+        snprintf(buf, n, "連線中…");
+        *color = t.muted;
+    } else if (!s_bridge_ok && s_last_sync_us > 0) {
+        snprintf(buf, n, "連不上主機，重試中…");
+        *color = t.warning;
+    } else if (s_pending_total > 0) {
+        snprintf(buf, n, "%d 件待審核", s_pending_total);
+        *color = t.warning;
+    } else if (hero_needs > 0) {
+        snprintf(buf, n, "%d 個 session 等待你回應", hero_needs);
+        *color = t.info;
+    } else if (hero_working > 0) {
+        snprintf(buf, n, "主機連著 · %d 個工作在跑", hero_working);
+    } else if (s_pending_total < 0 && s_sessions.empty() && s_snap_in_use) {
+        snprintf(buf, n, "更新中…");
+        *color = t.muted;
+    } else {
+        snprintf(buf, n, "主機連著 · 目前都閒著");
+    }
+}
+
+void ComputeTileTexts(const ProvCounts& c, char* big, size_t bn,
+                      uint32_t* big_color, char* cnts, size_t cn) {
+    const auto& t = pocket::T();
+    const bool no_data = !DashHasData();
+    if (no_data) {
+        snprintf(big, bn, "—");
+        *big_color = t.faint;
+        snprintf(cnts, cn, "載入中");
+        return;
+    }
+    if (c.needs > 0) {
+        snprintf(big, bn, "等待你回應");
+        *big_color = t.info;
+    } else if (c.busy > 0) {
+        snprintf(big, bn, "執行中");
+        *big_color = t.success;
+    } else {
+        snprintf(big, bn, "閒置");
+        *big_color = t.muted;
+    }
+    if (c.needs > 0) {
+        snprintf(cnts, cn, "等待 %d · 執行 %d · 閒置 %d", c.needs, c.busy, c.idle);
+    } else {
+        snprintf(cnts, cn, "執行中 %d · 閒置 %d", c.busy, c.idle);
+    }
+}
+
+std::string ComputeSyncText() {
+    if (s_last_sync_us > 0) {
+        int secs = static_cast<int>((esp_timer_get_time() - s_last_sync_us) / 1000000);
+        return pocket::RosterSseHealthy() ? "即時"
+                                          : ("同步 " + std::to_string(secs) + "s 前");
+    }
+    if (s_snap_in_use) return "快照 · 更新中…";
+    return "同步 --";
+}
+
+std::string ComputeUsageLine() {
+    // 活資料;沒有就用快照(欄位同構)
+    bool have = s_usage.ok;
+    bool cl_av = have ? s_usage.claude_available : s_snap.cl_avail;
+    bool cl_of = have ? s_usage.claude_official : s_snap.cl_official;
+    bool h5 = have ? s_usage.five_hour.present : s_snap.cl_5h;
+    bool d7 = have ? s_usage.seven_day.present : s_snap.cl_7d;
+    int h5v = have ? static_cast<int>(s_usage.five_hour.used_percent + 0.5)
+                   : s_snap.cl_5h_pct;
+    int d7v = have ? static_cast<int>(s_usage.seven_day.used_percent + 0.5)
+                   : s_snap.cl_7d_pct;
+    bool cx = have ? s_usage.codex_available : s_snap.cx_avail;
+    int cxv = have ? static_cast<int>(s_usage.codex_used_percent + 0.5)
+                   : s_snap.cx_pct;
+    if (!have && !s_snap_in_use) return "額度 --";
+    std::string line;
+    // 5h 窗閒置時橋回 null 是正常狀態,不是未同步;有哪個窗畫哪個窗。
+    if (cl_av && cl_of && (h5 || d7)) {
+        char ub[96];
+        if (h5 && d7) snprintf(ub, sizeof(ub), "Claude 5h %d%% · 7d %d%%", h5v, d7v);
+        else if (h5) snprintf(ub, sizeof(ub), "Claude 5h %d%%", h5v);
+        else snprintf(ub, sizeof(ub), "Claude 7d %d%%", d7v);
+        line = ub;
+    } else {
+        line = "Claude 額度未同步";
+    }
+    if (cx) {
+        char cb[32];
+        snprintf(cb, sizeof(cb), " · Codex %d%%", cxv);
+        line += cb;
+    }
+    return line;
+}
+
+std::string ComputeTbText(uint32_t* color) {
+    const auto& t = pocket::T();
+    *color = t.faint;
+    int q = 0, r = 0, st = 0, d = 0;
+    bool have = pocket::TaskboardCache(&q, &r, &st, &d);
+    if (!have && s_snap_in_use && s_snap.tb_valid) {
+        q = s_snap.tb_q; r = s_snap.tb_r; st = s_snap.tb_s; d = s_snap.tb_d;
+        have = true;
+    }
+    if (!have) return "";
+    char tb[72];
+    if (st > 0) {
+        snprintf(tb, sizeof(tb), "卡住 %d · 執行 %d · 排隊 %d", st, r, q);
+        *color = t.warning;
+    } else {
+        snprintf(tb, sizeof(tb), "執行 %d · 排隊 %d · 完成 %d", r, q, d);
+    }
+    return tb;
+}
+
+
 // 儀表板時鐘(建卡時立即填 + StatusBarTick 每秒更新)
 void UpdateDashClock() {
     if (s_dash_clock == nullptr || s_view != kViewDashboard) return;
@@ -453,7 +658,11 @@ void RosterRebuildTimerCb(lv_timer_t*) {
     s_roster_rebuild_timer = nullptr;  // repeat_count=1,LVGL 自刪
     if (!ScreenAlive()) return;
     if (s_qr_overlay != nullptr) return;  // 掃碼中別把 overlay 砍了
-    if (s_view == kViewDashboard) BuildBody();
+    if (DisplaySleep_IsAsleep()) {        // 熄屏不重繪,醒來補
+        s_dash_dirty = true;
+        return;
+    }
+    if (s_view == kViewDashboard) UpdateDashboard();
     else if (s_view == kViewSessions) RebuildSessionList();
 }
 void RosterRebuildAsync(void*) {
@@ -486,6 +695,12 @@ void ApplyRosterDiff(const std::vector<pocket::SessionInfo>& upserted,
             }
         }
         MarkSync(true);
+        // 正在看的 session 有新事件 → 立刻抓接力卡(不等輪詢)
+        if (s_view == kViewDetail && !s_detail_id.empty()) {
+            for (const auto& up : upserted) {
+                if (up.id == s_detail_id) { ForceRefresh(); break; }
+            }
+        }
         // 不在 12KB 的 SSE 棧上直接蓋整個儀表板(NVS+主題+幾十個物件,
         // 棧金絲雀會炸);排到 LVGL task(16KB+)再重建。此處持鎖,插
         // async timer 安全。
@@ -494,36 +709,104 @@ void ApplyRosterDiff(const std::vector<pocket::SessionInfo>& upserted,
     esp_lv_adapter_unlock();
 }
 
-// 儀表板:核准 +(SSE 不健康時)roster + 額度(45s 節流)
+// 把目前儀表板狀態打包存成快照(開機首屏用;store 內部節流)
+void SaveDashSnapshot() {
+    pocket::DashSnapshot snap;
+    snap.epoch = static_cast<int64_t>(time(nullptr));
+    if (snap.epoch < 1700000000) snap.epoch = 0;  // SNTP 還沒對到就不記時間
+    snap.pending_total = s_pending_total;
+    for (const auto& prov : pocket::TileProviders()) {
+        ProvCounts c = CountProv(prov.c_str());
+        pocket::DashSnapshot::Prov pr;
+        pr.prov = prov;
+        pr.working = c.busy; pr.needs = c.needs; pr.idle = c.idle;
+        pr.unread = c.unread > 0;
+        snap.provs.push_back(std::move(pr));
+    }
+    if (s_usage.ok) {
+        snap.cl_avail = s_usage.claude_available;
+        snap.cl_official = s_usage.claude_official;
+        snap.cl_5h = s_usage.five_hour.present;
+        snap.cl_5h_pct = static_cast<int>(s_usage.five_hour.used_percent + 0.5);
+        snap.cl_7d = s_usage.seven_day.present;
+        snap.cl_7d_pct = static_cast<int>(s_usage.seven_day.used_percent + 0.5);
+        snap.cx_avail = s_usage.codex_available;
+        snap.cx_pct = static_cast<int>(s_usage.codex_used_percent + 0.5);
+    }
+    snap.tb_valid = pocket::TaskboardCache(&snap.tb_q, &snap.tb_r,
+                                           &snap.tb_s, &snap.tb_d);
+    pocket::SaveSnapshot(snap);
+}
+
+// 儀表板刷新:漸進上屏——核准先畫,roster 再畫,額度最後補一格。
+// 核准走哨兵共用快取(單一擁有者);額度 60s 節流、熄屏不抓。
 void RefreshDashboardTask(void* arg) {
     auto info = pocket::Load();
-    auto a = pocket::ListPendingApprovals(info.host, info.token);
-    const bool sse_ok = pocket::RosterSseHealthy();
-    pocket::SessionList r;
-    if (!sse_ok) r = pocket::ListSessions(info.host, info.token);
-    pocket::UsageInfo u;
-    bool got_usage = false;
-    if (esp_timer_get_time() - s_usage_ts_us > 45LL * 1000 * 1000) {
-        u = pocket::GetUsage(info.host, info.token);
-        got_usage = u.ok;
+
+    // 1) 核准:15 秒內哨兵抓過就直接用,否則自己抓並回填共用快取
+    pocket::ApprovalList a;
+    long long age_us = 0;
+    bool have_a = pocket::ApprovalsCache(&a, &age_us) && age_us < 15LL * 1000 * 1000;
+    if (!have_a) {
+        a = pocket::ListPendingApprovals(info.host, info.token);
+        if (a.ok) pocket::ShareApprovals(a);
     }
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
         if (RefreshGenCurrent(arg) && ScreenAlive() && s_view == kViewDashboard) {
-            MarkSync(a.ok && (sse_ok || r.ok));
+            MarkSync(a.ok);
             if (a.ok) {
-                s_approvals = std::move(a.items);
+                s_approvals = a.items;
                 s_pending_total = a.total;
+                if (!s_sessions.empty() || !pocket::RosterSseHealthy()) {
+                    // roster 可能還沒來:先把核准畫上去
+                }
             }
-            if (r.ok) s_sessions = std::move(r.items);
-            if (got_usage) {
-                s_usage = u;
-                s_usage_ts_us = esp_timer_get_time();
-            }
-            if (s_qr_overlay == nullptr) {
-                BuildBody();  // 儀表板整卡重繪(資料量小,直接重建)
-            }
+            if (s_qr_overlay == nullptr) UpdateDashboard();
         }
         esp_lv_adapter_unlock();
+    }
+
+    // 2) roster(SSE 健康就免抓,差分流會自己來)
+    const bool sse_ok = pocket::RosterSseHealthy();
+    if (!sse_ok) {
+        auto r = pocket::ListSessions(info.host, info.token);
+        if (esp_lv_adapter_lock(-1) == ESP_OK) {
+            if (RefreshGenCurrent(arg) && ScreenAlive() && s_view == kViewDashboard) {
+                if (r.ok) {
+                    s_sessions = std::move(r.items);
+                    MarkSync(a.ok && r.ok);
+                } else {
+                    MarkSync(false);
+                }
+                if (s_qr_overlay == nullptr) UpdateDashboard();
+            }
+            esp_lv_adapter_unlock();
+        }
+    }
+
+    // 3) 額度:60s 節流,熄屏不抓;只補一格文字,不重繪整頁
+    if (!DisplaySleep_IsAsleep() &&
+        esp_timer_get_time() - s_usage_ts_us > 60LL * 1000 * 1000) {
+        auto u = pocket::GetUsage(info.host, info.token);
+        if (u.ok) {
+            if (esp_lv_adapter_lock(-1) == ESP_OK) {
+                if (RefreshGenCurrent(arg) && ScreenAlive()) {
+                    s_usage = u;
+                    s_usage_ts_us = esp_timer_get_time();
+                    if (s_view == kViewDashboard && s_dash.usage_lbl != nullptr) {
+                        lv_label_set_text(s_dash.usage_lbl,
+                                          ComputeUsageLine().c_str());
+                    }
+                }
+                esp_lv_adapter_unlock();
+            }
+        }
+    }
+
+    // 4) 成功才記快照(下次開機首屏)
+    if (a.ok) {
+        s_snap_in_use = false;  // 已有活資料,之後都走活資料
+        SaveDashSnapshot();
     }
     FinishRefresh(arg);
     vTaskDelete(nullptr);
@@ -532,6 +815,7 @@ void RefreshDashboardTask(void* arg) {
 void RefreshApprovalsTask(void* arg) {
     auto info = pocket::Load();
     auto r = pocket::ListPendingApprovals(info.host, info.token);
+    if (r.ok) pocket::ShareApprovals(r);  // 回填共用快取(響鈴判斷同源)
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
         if (RefreshGenCurrent(arg) && ScreenAlive() && s_view == kViewApprovals) {
             MarkSync(r.ok);
@@ -633,8 +917,16 @@ void RefreshCardsTask(void* arg) {
         if (RefreshGenCurrent(arg) && ScreenAlive() && s_view == kViewDetail) {
             MarkSync(r.ok);
             if (r.ok) {
+                std::string ck = r.phase + "|" + r.label + "|" +
+                                 std::to_string(r.cards.size());
+                if (!r.cards.empty()) {
+                    ck += r.cards.back().text;
+                    ck += r.cards.back().kind;
+                }
+                const bool changed = ck != s_cards_key;
+                s_cards_key = std::move(ck);
                 s_cards = std::move(r.cards);
-                RebuildDetailCards();
+                if (changed) RebuildDetailCards();
                 if (s_status != nullptr && (!r.label.empty() || !r.phase.empty())) {
                     std::string msg = r.label.empty() ? r.phase : r.label;
                     lv_label_set_text(s_status, msg.c_str());
@@ -693,21 +985,21 @@ void OnRefreshClicked(lv_event_t*) { ForceRefresh(); }
 void OnStatusClicked(lv_event_t*) { ForceRefresh(); }  // 錯誤留痕 → 點一下重試
 void PollTimerCb(lv_timer_t*) {
     if (!pocket::IsPaired()) return;
+    // 熄屏休眠:UI 輪詢全停(哨兵照常盯核准,響鈴會點亮)
+    if (DisplaySleep_IsAsleep()) return;
     // 橋斷線退避:死主機秒回失敗時,每一拍都重做 TLS 握手會把內部
     // RAM 吃光(LV_ASSERT_MALLOC 直接 abort → 開機循環)。失敗後以
     // 2^n 拍跳過,最長每 8 拍試一次;一恢復就歸零。
-    static uint8_t skip_left = 0;
-    static uint8_t backoff = 0;
     if (s_bridge_ok) {
-        skip_left = 0;
-        backoff = 0;
+        s_poll_skip = 0;
+        s_poll_backoff = 0;
     } else {
-        if (skip_left > 0) {
-            --skip_left;
+        if (s_poll_skip > 0) {
+            --s_poll_skip;
             return;
         }
-        if (backoff < 3) ++backoff;
-        skip_left = (1 << backoff) - 1;  // 1,3,7 拍
+        if (s_poll_backoff < 3) ++s_poll_backoff;
+        s_poll_skip = (1 << s_poll_backoff) - 1;  // 1,3,7 拍
     }
     StartRefresh();
 }
@@ -1096,6 +1388,7 @@ void DoSwitchView(void* param) {
     }
     s_view = v;
     BuildBody();
+    ArmPollTimer(15000);
     if (pocket::IsPaired()) ForceRefresh();
 }
 
@@ -1163,6 +1456,7 @@ void OnSessionClicked(lv_event_t* e) {
     uintptr_t idx = reinterpret_cast<uintptr_t>(lv_event_get_user_data(e));
     if (idx >= s_sessions.size()) return;
     s_detail_id = s_sessions[idx].id;
+    s_cards_key.clear();
     s_detail_title = s_sessions[idx].title.empty() ? s_sessions[idx].id : s_sessions[idx].title;
     SwitchView(kViewDetail);
 }
@@ -1230,35 +1524,16 @@ void BuildDashboard(lv_obj_t* body) {
     lv_obj_set_style_pad_row(col, 12, LV_PART_MAIN);
     lv_obj_set_scroll_dir(col, LV_DIR_VER);
 
+    s_dash = DashHandles{};  // 重建 = 控制代碼全部重掛
+
     // 1) hero:主機狀態一句話 + 時間(iOS 儀表板同款)
     lv_obj_t* hero = MakeCard(col, 688);
     lv_obj_set_height(hero, 112);
-    int hero_working = 0, hero_needs = 0;
-    for (const auto& si : s_sessions) {
-        if (si.activity == "working") ++hero_working;
-        else if (si.activity == "needs_input") ++hero_needs;
-    }
     char hbuf[96];
-    uint32_t hcolor = t.text;
-    // 優先序照 CIS:審批(琥珀)> 等待你回應(靛)> 執行中 > 閒置。
-    if (!s_bridge_ok && s_last_sync_us == 0) {
-        snprintf(hbuf, sizeof(hbuf), "連線中…");
-        hcolor = t.muted;
-    } else if (!s_bridge_ok) {
-        snprintf(hbuf, sizeof(hbuf), "連不上主機，重試中…");
-        hcolor = t.warning;
-    } else if (s_pending_total > 0) {
-        snprintf(hbuf, sizeof(hbuf), "%d 件待審核", s_pending_total);
-        hcolor = t.warning;
-    } else if (hero_needs > 0) {
-        snprintf(hbuf, sizeof(hbuf), "%d 個 session 等待你回應", hero_needs);
-        hcolor = t.info;
-    } else if (hero_working > 0) {
-        snprintf(hbuf, sizeof(hbuf), "主機連著 · %d 個工作在跑", hero_working);
-    } else {
-        snprintf(hbuf, sizeof(hbuf), "主機連著 · 目前都閒著");
-    }
+    uint32_t hcolor;
+    ComputeHero(hbuf, sizeof(hbuf), &hcolor);
     lv_obj_t* hs = MakeLabel(hero, hbuf, &font_puhui_30_4, hcolor);
+    s_dash.hero_lbl = hs;
     lv_obj_align(hs, LV_ALIGN_TOP_LEFT, 2, 0);
     lv_label_set_long_mode(hs, LV_LABEL_LONG_DOT);
     lv_obj_set_width(hs, 520);  // 右側讓位給掃碼+齒輪兩顆圓鈕
@@ -1301,6 +1576,7 @@ void BuildDashboard(lv_obj_t* body) {
     lv_obj_add_flag(appr, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(appr, OnGoApprovals, LV_EVENT_CLICKED, nullptr);
     int pending = s_pending_total;
+    s_dash.appr_variant = pending > 0 ? 1 : 0;
     if (pending > 0) {
         // CIS:審批=琥珀訊號(1px 琥珀框 + 左緣相位條),紅只留給主按鈕。
         lv_obj_set_style_border_color(appr, lv_color_hex(t.warning), LV_PART_MAIN);
@@ -1324,6 +1600,7 @@ void BuildDashboard(lv_obj_t* body) {
         lv_obj_t* cnt = MakeLabel(badge, std::to_string(pending).c_str(),
                                   &font_puhui_20_4, t.on_amber);
         lv_obj_center(cnt);
+        s_dash.appr_badge_cnt = cnt;
 
         lv_obj_t* go = MakeButton(appr, "審核中心 ›", OnGoApprovals,
                                   t.accent, t.on_accent, 190, 52);
@@ -1331,9 +1608,10 @@ void BuildDashboard(lv_obj_t* body) {
         // 固定一列高(預覽內容進審核中心看),儀表板才塞得下四磚不捲動
         lv_obj_set_height(appr, 84);
     } else {
-        lv_obj_t* dot = MakeDot(appr, 12, pending == 0 ? t.success : t.faint);
+        const bool known = pending == 0 && DashHasData();
+        lv_obj_t* dot = MakeDot(appr, 12, known ? t.success : t.faint);
         lv_obj_align(dot, LV_ALIGN_LEFT_MID, 2, 0);
-        lv_obj_t* msg = MakeLabel(appr, pending == 0 ? "目前無待審核" : "待審核 載入中…",
+        lv_obj_t* msg = MakeLabel(appr, known ? "目前無待審核" : "待審核 更新中…",
                                   &font_puhui_20_4, t.muted);
         lv_obj_align(msg, LV_ALIGN_LEFT_MID, 26, 0);
         lv_obj_set_height(appr, 64);
@@ -1359,18 +1637,14 @@ void BuildDashboard(lv_obj_t* body) {
     int tiles_shown = 0;
     for (const auto& prov_str : s_tile_provs) {
         if (tiles_shown >= 4) break;
+        DashTileH& th = s_dash.tiles[tiles_shown];
         ++tiles_shown;
         const char* prov = prov_str.c_str();
-        int busy = 0, idle = 0, needs = 0, unread = 0;
-        for (const auto& si : s_sessions) {
-            if (si.provider != prov) continue;
-            if (si.activity == "working") ++busy;
-            else if (si.activity == "needs_input") ++needs;
-            else ++idle;
-            if (si.unread) ++unread;
-        }
+        th.prov = prov_str;
+        ProvCounts pc = CountProv(prov);
 
         lv_obj_t* tile = lv_obj_create(grid);
+        th.tile = tile;
         lv_obj_set_size(tile, 338, 148);
         lv_obj_set_style_bg_color(tile, lv_color_hex(pocket::ProviderColor(prov, t)),
                                   LV_PART_MAIN);
@@ -1385,41 +1659,30 @@ void BuildDashboard(lv_obj_t* body) {
         lv_obj_add_event_cb(tile, OnProviderTileClicked, LV_EVENT_CLICKED,
                             const_cast<char*>(prov));
         // CIS:強調不加寬框,左緣 3px 相位條(等待你回應=靛)。
-        if (needs > 0) MakeLeftStrip(tile, t.info);
+        // 相位條/未讀點常駐建立,hidden 切換(原地更新不動結構)。
+        th.strip = MakeLeftStrip(tile, t.info);
+        if (pc.needs == 0) lv_obj_add_flag(th.strip, LV_OBJ_FLAG_HIDDEN);
 
         lv_obj_t* dot = MakeDot(tile, 12, pocket::ProviderColor(prov, t));
         lv_obj_align(dot, LV_ALIGN_TOP_LEFT, 0, 6);
-        if (unread > 0) {  // Star Yellow 未讀點(手機讀過就會自動熄)
-            lv_obj_t* ud = MakeDot(tile, 12, t.amber);
-            lv_obj_align(ud, LV_ALIGN_TOP_RIGHT, 0, 6);
-        }
+        th.udot = MakeDot(tile, 12, t.amber);  // Star Yellow 未讀點
+        lv_obj_align(th.udot, LV_ALIGN_TOP_RIGHT, 0, 6);
+        if (pc.unread == 0) lv_obj_add_flag(th.udot, LV_OBJ_FLAG_HIDDEN);
         lv_obj_t* name = MakeLabel(tile, pocket::ProviderName(prov), &font_puhui_20_4, t.text);
         lv_obj_align(name, LV_ALIGN_TOP_LEFT, 22, 0);
 
         char big[40];
+        char cnts[64];
         uint32_t big_color;
-        if (needs > 0) {
-            snprintf(big, sizeof(big), "等待你回應");
-            big_color = t.info;
-        } else if (busy > 0) {
-            snprintf(big, sizeof(big), "執行中");
-            big_color = t.success;
-        } else {
-            snprintf(big, sizeof(big), "閒置");
-            big_color = t.muted;
-        }
+        ComputeTileTexts(pc, big, sizeof(big), &big_color, cnts, sizeof(cnts));
         lv_obj_t* word = MakeLabel(tile, big, &font_puhui_30_4, big_color);
         lv_obj_align(word, LV_ALIGN_TOP_LEFT, 0, 42);
-
-        char cnts[64];
-        if (needs > 0) {
-            snprintf(cnts, sizeof(cnts), "等待 %d · 執行 %d · 閒置 %d", needs, busy, idle);
-        } else {
-            snprintf(cnts, sizeof(cnts), "執行中 %d · 閒置 %d", busy, idle);
-        }
+        th.word = word;
         lv_obj_t* cl = MakeLabel(tile, cnts, &font_puhui_20_4, t.muted);
         lv_obj_align(cl, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+        th.counts = cl;
     }
+    s_dash.tile_n = tiles_shown;
     if (tiles_shown == 0) {
         lv_obj_t* hint = MakeLabel(grid, "還沒挑磚 · 到設定「儀表板磚」選最多 4 個",
                                    &font_puhui_20_4, t.muted);
@@ -1429,8 +1692,13 @@ void BuildDashboard(lv_obj_t* body) {
     // 4) 系統健康(兩列:bridge/同步 + 額度/taskboard)
     lv_obj_t* health = MakeCard(col, 688);
     lv_obj_set_height(health, 104);
-    lv_obj_t* bdot = MakeDot(health, 10, s_bridge_ok ? t.success : t.danger);
+    // 三態:還沒打過 = faint(不說謊);打過才給 success/danger
+    uint32_t dot_color = s_last_sync_us > 0
+                             ? (s_bridge_ok ? t.success : t.danger)
+                             : (s_bridge_ok ? t.success : t.faint);
+    lv_obj_t* bdot = MakeDot(health, 10, dot_color);
     lv_obj_align(bdot, LV_ALIGN_TOP_LEFT, 2, 8);
+    s_dash.bdot = bdot;
     auto info = pocket::Load();
     std::string hostline = "Bridge · " + (info.host.empty() ? "未配對" : info.host);
     lv_obj_t* hl = MakeLabel(health, hostline.c_str(), &font_puhui_20_4, t.muted);
@@ -1438,57 +1706,94 @@ void BuildDashboard(lv_obj_t* body) {
     lv_label_set_long_mode(hl, LV_LABEL_LONG_DOT);
     lv_obj_set_width(hl, 440);
 
-    std::string sync = "同步 --";
-    if (s_last_sync_us > 0) {
-        int secs = static_cast<int>((esp_timer_get_time() - s_last_sync_us) / 1000000);
-        sync = pocket::RosterSseHealthy() ? "即時" : ("同步 " + std::to_string(secs) + "s 前");
-    }
+    std::string sync = ComputeSyncText();
     lv_obj_t* sl = MakeLabel(health, sync.c_str(), &font_puhui_20_4, t.faint);
     lv_obj_align(sl, LV_ALIGN_TOP_RIGHT, -2, 2);
+    s_dash.sync_lbl = sl;
 
     // 第二列:Claude/Codex 額度(左)+ taskboard 計數(右)
-    std::string usage_line = "額度 --";
-    if (s_usage.ok) {
-        if (s_usage.claude_available && s_usage.claude_official &&
-            s_usage.five_hour.present) {
-            char ub[96];
-            if (s_usage.seven_day.present) {
-                snprintf(ub, sizeof(ub), "Claude 5h %d%% · 7d %d%%",
-                         static_cast<int>(s_usage.five_hour.used_percent + 0.5),
-                         static_cast<int>(s_usage.seven_day.used_percent + 0.5));
-            } else {
-                snprintf(ub, sizeof(ub), "Claude 5h %d%%",
-                         static_cast<int>(s_usage.five_hour.used_percent + 0.5));
-            }
-            usage_line = ub;
-        } else {
-            usage_line = "Claude 額度未同步";
-        }
-        if (s_usage.codex_available) {
-            char cb[32];
-            snprintf(cb, sizeof(cb), " · Codex %d%%",
-                     static_cast<int>(s_usage.codex_used_percent + 0.5));
-            usage_line += cb;
-        }
-    }
+    std::string usage_line = ComputeUsageLine();
     lv_obj_t* ul = MakeLabel(health, usage_line.c_str(), &font_puhui_20_4, t.muted);
     lv_obj_align(ul, LV_ALIGN_BOTTOM_LEFT, 2, -2);
     lv_label_set_long_mode(ul, LV_LABEL_LONG_DOT);
     lv_obj_set_width(ul, 380);
+    s_dash.usage_lbl = ul;
 
-    int tb_q = 0, tb_r = 0, tb_s = 0, tb_d = 0;
-    if (pocket::TaskboardCache(&tb_q, &tb_r, &tb_s, &tb_d)) {
-        char tb[72];
-        uint32_t tb_color = t.faint;
-        if (tb_s > 0) {
-            snprintf(tb, sizeof(tb), "卡住 %d · 執行 %d · 排隊 %d", tb_s, tb_r, tb_q);
-            tb_color = t.warning;
-        } else {
-            snprintf(tb, sizeof(tb), "執行 %d · 排隊 %d · 完成 %d", tb_r, tb_q, tb_d);
-        }
-        lv_obj_t* tl2 = MakeLabel(health, tb, &font_puhui_20_4, tb_color);
-        lv_obj_align(tl2, LV_ALIGN_BOTTOM_RIGHT, -2, -2);
+    uint32_t tb_color;
+    std::string tb_line = ComputeTbText(&tb_color);
+    lv_obj_t* tl2 = MakeLabel(health, tb_line.c_str(), &font_puhui_20_4, tb_color);
+    lv_obj_align(tl2, LV_ALIGN_BOTTOM_RIGHT, -2, -2);
+    s_dash.tb_lbl = tl2;
+}
+
+// 原地更新:只動字和顏色。結構變了回傳 false,呼叫端 fallback BuildBody。
+bool UpdateDashboardInPlace() {
+    if (s_view != kViewDashboard || s_dash.hero_lbl == nullptr) return false;
+    // 結構變更檢查:審核卡版型、磚組
+    const int want_variant = s_pending_total > 0 ? 1 : 0;
+    if (want_variant != s_dash.appr_variant) return false;
+    auto tiles = pocket::TileProviders();
+    if (static_cast<int>(tiles.size()) != s_dash.tile_n) return false;
+    for (int i = 0; i < s_dash.tile_n; ++i) {
+        if (tiles[i] != s_dash.tiles[i].prov) return false;
     }
+
+    const auto& t = pocket::T();
+    char hbuf[96];
+    uint32_t hcolor;
+    ComputeHero(hbuf, sizeof(hbuf), &hcolor);
+    lv_label_set_text(s_dash.hero_lbl, hbuf);
+    lv_obj_set_style_text_color(s_dash.hero_lbl, lv_color_hex(hcolor), LV_PART_MAIN);
+
+    if (s_dash.appr_badge_cnt != nullptr && s_pending_total > 0) {
+        lv_label_set_text(s_dash.appr_badge_cnt,
+                          std::to_string(s_pending_total).c_str());
+    }
+
+    for (int i = 0; i < s_dash.tile_n; ++i) {
+        DashTileH& th = s_dash.tiles[i];
+        if (th.word == nullptr) continue;
+        ProvCounts pc = CountProv(th.prov.c_str());
+        char big[40];
+        char cnts[64];
+        uint32_t big_color;
+        ComputeTileTexts(pc, big, sizeof(big), &big_color, cnts, sizeof(cnts));
+        lv_label_set_text(th.word, big);
+        lv_obj_set_style_text_color(th.word, lv_color_hex(big_color), LV_PART_MAIN);
+        lv_label_set_text(th.counts, cnts);
+        if (th.strip != nullptr) {
+            if (pc.needs > 0) lv_obj_remove_flag(th.strip, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(th.strip, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (th.udot != nullptr) {
+            if (pc.unread > 0) lv_obj_remove_flag(th.udot, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(th.udot, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    if (s_dash.bdot != nullptr) {
+        uint32_t dc = s_last_sync_us > 0 ? (s_bridge_ok ? t.success : t.danger)
+                                         : (s_bridge_ok ? t.success : t.faint);
+        lv_obj_set_style_bg_color(s_dash.bdot, lv_color_hex(dc), LV_PART_MAIN);
+    }
+    if (s_dash.sync_lbl != nullptr) {
+        lv_label_set_text(s_dash.sync_lbl, ComputeSyncText().c_str());
+    }
+    if (s_dash.usage_lbl != nullptr) {
+        lv_label_set_text(s_dash.usage_lbl, ComputeUsageLine().c_str());
+    }
+    if (s_dash.tb_lbl != nullptr) {
+        uint32_t tb_color;
+        std::string tb_line = ComputeTbText(&tb_color);
+        lv_label_set_text(s_dash.tb_lbl, tb_line.c_str());
+        lv_obj_set_style_text_color(s_dash.tb_lbl, lv_color_hex(tb_color), LV_PART_MAIN);
+    }
+    return true;
+}
+
+// 更新儀表板:能原地就原地,不能就整頁重建(呼叫端需持 LVGL 鎖)
+void UpdateDashboard() {
+    if (!UpdateDashboardInPlace()) BuildBody();
 }
 
 // ---------------------------------------------------------------------------
@@ -1508,12 +1813,22 @@ void BuildApprovalsView(lv_obj_t* parent) {
     ArmLoadingHint();
 
     s_list = MakeListContainer(parent, 94, 556);
+    s_appr_key.clear();
     RebuildApprovalCards();
 }
 
 void RebuildApprovalCards() {
     if (s_list == nullptr) return;
+    std::string key;
+    for (const auto& a : s_approvals) {
+        key += a.id;
+        key += '|';
+    }
+    key += std::to_string(s_pending_total);
+    if (key == s_appr_key) return;
+    s_appr_key = key;
     const auto& t = pocket::T();
+    int32_t scroll_y = lv_obj_get_scroll_y(s_list);
     lv_obj_clean(s_list);
     if (s_approvals.empty()) {
         lv_obj_t* empty = MakeLabel(s_list, "沒有待審核事項", &font_puhui_20_4, t.muted);
@@ -1586,7 +1901,7 @@ void RebuildApprovalCards() {
             lv_obj_add_event_cb(btn, OnOptionClicked, LV_EVENT_CLICKED,
                                 reinterpret_cast<void*>(packed));
         }
-    }
+    }    if (scroll_y > 0) lv_obj_scroll_to_y(s_list, scroll_y, LV_ANIM_OFF);
 }
 
 // ---------------------------------------------------------------------------
@@ -1696,12 +2011,24 @@ void BuildSessionsView(lv_obj_t* parent) {
     MakeStatusRetryable();
 
     s_list = MakeListContainer(parent, 94, 556);
+    s_sess_key.clear();
     RebuildSessionList();
 }
 
 void RebuildSessionList() {
     if (s_list == nullptr) return;
+    std::string key = s_filter_provider;
+    for (const auto& si : s_sessions) {
+        key += si.id;
+        key += si.activity;
+        key += si.unread ? '1' : '0';
+        key += si.title;
+        key += '|';
+    }
+    if (key == s_sess_key) return;
+    s_sess_key = key;
     const auto& t = pocket::T();
+    int32_t scroll_y = lv_obj_get_scroll_y(s_list);
     lv_obj_clean(s_list);
     int shown = 0;
     for (size_t i = 0; i < s_sessions.size(); ++i) {
@@ -1761,7 +2088,7 @@ void RebuildSessionList() {
     if (s_status != nullptr) {
         lv_label_set_text(s_status, ("共 " + std::to_string(shown) + " 條").c_str());
         lv_obj_set_style_text_color(s_status, lv_color_hex(t.muted), LV_PART_MAIN);
-    }
+    }    if (scroll_y > 0) lv_obj_scroll_to_y(s_list, scroll_y, LV_ANIM_OFF);
 }
 
 // ---------------------------------------------------------------------------
@@ -2205,6 +2532,11 @@ void StatusBarTick(lv_timer_t*) {
                                   lv_color_hex(s_bridge_ok ? t.success : t.faint),
                                   LV_PART_MAIN);
     }
+    // 熄屏期間 SSE 累積的變更,醒來第一拍補繪
+    if (!DisplaySleep_IsAsleep() && s_dash_dirty.exchange(false)) {
+        if (s_view == kViewDashboard) UpdateDashboard();
+        else if (s_view == kViewSessions) RebuildSessionList();
+    }
     // 閒置調光:3 分鐘沒碰 → 12%;一碰(或哨兵 RestoreBrightness)就還原
     // 熄屏休眠中不插手(否則 3 分鐘後把背光從 0 調回 12%,黑幕漏光)
     if (DisplaySleep_IsAsleep()) return;
@@ -2272,6 +2604,7 @@ void BuildBody() {
     s_status = nullptr;
     s_list = nullptr;
     s_dash_clock = nullptr;
+    s_dash = DashHandles{};
     lv_obj_clean(s_body);
     if (!pocket::IsPaired()) {
         BuildUnpaired(s_body);
@@ -2286,9 +2619,8 @@ void BuildBody() {
         case kViewBluetooth: BuildBluetoothView(s_body); break;
         case kViewDiag: BuildDiagView(s_body); break;
     }
-    // 刷新由導航點(SwitchView/Create/配對成功)觸發;這裡只管畫面與輪詢,
-    // 否則刷新任務回頭重繪時會再觸發刷新,形成循環。
-    ArmPollTimer(10000);
+    // 輪詢改在視圖進場時武裝(DoSwitchView/Create):資料刷新用原地更新
+    // 不再經過這裡,舊的「每次重建重置輪詢相位」漂移因此消失。
 }
 
 void OnSwipeBack() {
@@ -2314,6 +2646,30 @@ void OnSwipeBack() {
 
 }  // namespace
 
+// WiFi 連上 → 立即補打:清輪詢退避、ForceRefresh、踢 SSE 重連。
+// 沒這個的話,開機第一發(WiFi 未就緒)會失敗,之後要等輪詢退避
+// (10 → 30 → 70 秒)才有資料,首屏就是「讀取有點久」。
+void NetUpAsync(void*) {
+    s_poll_skip = 0;
+    s_poll_backoff = 0;
+    if (ScreenAlive() && pocket::IsPaired()) ForceRefresh();
+}
+
+void OnGotIp(void*, esp_event_base_t, int32_t, void*) {
+    pocket::KickRosterSse();
+    if (esp_lv_adapter_lock(-1) == ESP_OK) {
+        lv_async_call(NetUpAsync, nullptr);
+        esp_lv_adapter_unlock();
+    }
+}
+
+void RegisterNetUpHandler() {
+    static bool s_registered = false;
+    if (s_registered) return;
+    s_registered = true;
+    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, OnGotIp, nullptr);
+}
+
 lv_obj_t* PocketScreen::Create() {
     const auto& t = pocket::T();
     lv_obj_t* scr = lv_obj_create(nullptr);
@@ -2332,8 +2688,21 @@ lv_obj_t* PocketScreen::Create() {
     lv_obj_remove_flag(s_body, LV_OBJ_FLAG_SCROLLABLE);
 
     s_scr = scr;
+    // 開機首屏:先畫上次已知快照(<100ms),活資料到了再覆蓋
+    if (!s_snap.valid && s_last_sync_us == 0 && s_sessions.empty()) {
+        s_snap = pocket::LoadSnapshot();
+        s_snap_in_use = s_snap.valid;
+        if (s_snap.valid && s_pending_total < 0) {
+            s_pending_total = s_snap.pending_total;
+        }
+    }
     BuildBody();
-    if (pocket::IsPaired()) ForceRefresh();
+    ArmPollTimer(15000);
+    // WiFi 還沒好就不浪費第一發(got-IP 事件會立刻補打)
+    if (pocket::IsPaired() && WifiStation::GetInstance().IsConnected()) {
+        ForceRefresh();
+    }
+    RegisterNetUpHandler();
 
     if (s_sb_timer == nullptr) {
         s_sb_timer = lv_timer_create(StatusBarTick, 1000, nullptr);
@@ -2384,5 +2753,6 @@ void PocketScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         s_sb_wifi_dot = nullptr;
         s_sb_bridge_dot = nullptr;
         s_dash_clock = nullptr;
+        s_dash = DashHandles{};
         }
 }

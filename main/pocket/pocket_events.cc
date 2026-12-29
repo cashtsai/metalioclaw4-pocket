@@ -19,6 +19,7 @@ namespace {
 constexpr const char* TAG = "PocketSse";
 
 std::atomic<bool> s_run{false};
+std::atomic<bool> s_kick{false};
 std::atomic<bool> s_task_alive{false};
 std::atomic<int64_t> s_last_byte_us{0};
 RosterDiffCb s_cb = nullptr;
@@ -138,6 +139,10 @@ void SseTask(void*) {
         if (delay_s > 30) delay_s = 30;
         ESP_LOGI(TAG, "roster sse reconnect in %ds", delay_s);
         for (int i = 0; i < delay_s * 10 && s_run.load(); ++i) {
+            if (s_kick.exchange(false)) {
+                fail = 0;  // WiFi 剛連上:清退避立刻重連
+                break;
+            }
             vTaskDelay(pdMS_TO_TICKS(100));
         }
     }
@@ -163,6 +168,8 @@ void StartRosterSse(RosterDiffCb cb) {
 }
 
 void StopRosterSse() { s_run = false; }
+
+void KickRosterSse() { s_kick = true; }
 
 bool RosterSseHealthy() {
     if (!s_run.load() || !s_task_alive.load()) return false;
