@@ -26,7 +26,9 @@
 #include "display_sleep.h"
 #include "esp_app_desc.h"
 #include "font_awesome.h"
+#if !CONFIG_POCKET_DEDICATED_MODE
 #include "home_screen/home_screen.h"
+#endif
 #include "network_screen/network_screen.h"
 #include "ota.h"
 #include "pocket/pocket_client.h"
@@ -2295,10 +2297,15 @@ void OnSwipeBack() {
     if (s_view == kViewDiag) { SwitchView(kViewSettings); return; }
     if (s_view == kViewSessions || s_view == kViewApprovals ||
         s_view == kViewSettings) { SwitchView(kViewDashboard); return; }
+#if CONFIG_POCKET_DEDICATED_MODE
+    // 純 Pocket 機:儀表板就是根,右滑不再有桌面管理區
+    return;
+#else
     lv_obj_t* old_scr = lv_screen_active();
     lv_obj_t* home = HomeScreen::Create();
     lv_screen_load(home);
     if (old_scr != nullptr && old_scr != home) lv_obj_delete_async(old_scr);
+#endif
 }
 
 }  // namespace

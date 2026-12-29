@@ -27,8 +27,11 @@
 
 #ifdef HAVE_LVGL
 #include "ota_screen.h"
+#include "sdkconfig.h"
+#if !CONFIG_POCKET_DEDICATED_MODE
 #include "home_screen.h"
 #include "chat_screen/chat_screen.h"
+#endif
 #endif
 
 #define TAG "Application"
@@ -210,7 +213,7 @@ void Application::CheckNewVersion(Ota& ota) {
             esp_err_t err = ota.Activate();
             if (err == ESP_OK) {
                 pending_activation_code_.clear();
-#ifdef HAVE_LVGL
+#if defined(HAVE_LVGL) && !CONFIG_POCKET_DEDICATED_MODE
                 HomeScreen::RefreshStatusBar();
 #endif
                 xEventGroupSetBits(event_group_, MAIN_EVENT_CHECK_NEW_VERSION_DONE);
@@ -234,7 +237,7 @@ void Application::ShowActivationCode(const std::string& code, const std::string&
 
     // OTA 激活：仅缓存验证码供状态栏展示，不 Alert、不播报数字音。
     pending_activation_code_ = code;
-#ifdef HAVE_LVGL
+#if defined(HAVE_LVGL) && !CONFIG_POCKET_DEDICATED_MODE
     HomeScreen::RefreshStatusBar();
 #endif
     ESP_LOGI(TAG, "Activation code ready for status bar (no TTS): %s (%s)",
@@ -897,7 +900,9 @@ void Application::SetDeviceState(DeviceState state) {
     }
 
 #ifdef HAVE_LVGL
+#if !CONFIG_POCKET_DEDICATED_MODE
     ChatScreen::RefreshDeviceState();
+#endif
 #endif
 }
 

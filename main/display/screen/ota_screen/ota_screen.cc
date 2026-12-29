@@ -8,7 +8,13 @@
 
 #include "assets/lang_config.h"
 #include "esp_lv_adapter.h"
+#include "sdkconfig.h"
+#if CONFIG_POCKET_DEDICATED_MODE
+#include "pocket_screen/pocket_screen.h"
+#include "screen_util.h"
+#else
 #include "home_screen/home_screen.h"
+#endif
 #include "screen_util.h"
 
 LV_FONT_DECLARE(font_puhui_20_4);
@@ -303,8 +309,15 @@ void OtaScreen::Dismiss() {
     s_ui = {};
     s_start_time_us = 0;
 
-    lv_obj_t* home = HomeScreen::Create();
-    lv_screen_load(home);
+#if CONFIG_POCKET_DEDICATED_MODE
+    // 專用機:OTA 結束/失敗回 Pocket 儀表板,不准流落到 xiaozhi 桌面
+    lv_obj_t* next = PocketScreen::Create();
+    screen_attach_lifecycle(next, PocketScreen::LifecycleCallback);
+    lv_screen_load(next);
+#else
+    lv_obj_t* next = HomeScreen::Create();
+    lv_screen_load(next);
+#endif
     if (old_screen != nullptr) {
         lv_obj_delete(old_screen);
     }

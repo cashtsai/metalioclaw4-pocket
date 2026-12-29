@@ -6,9 +6,12 @@
 #include <esp_log.h>
 #include <lvgl.h>
 
-#include "home_screen/home_screen.h"
+#include "power_control.h"
 #include "settings.h"
+#include "sdkconfig.h"
+#if !CONFIG_POCKET_DEDICATED_MODE
 #include "standby_screen/standby_screen.h"
+#endif
 
 namespace {
 
@@ -75,11 +78,12 @@ void OnIdleTick(lv_timer_t* /*timer*/) {
             std::snprintf(reason, sizeof(reason),
                           I18n::T("无操作 %u 分钟自动关机"),
                           static_cast<unsigned>(shutdown_ms / (60U * 1000U)));
-            HomeScreen::RequestSystemShutdown(reason);
+            PowerControl_RequestShutdown(reason);
         }
         return;
     }
 
+#if !CONFIG_POCKET_DEDICATED_MODE
     if (s.session == IdlePowerSession::Home && standby_ms > 0 &&
         idle_ms >= standby_ms) {
         if (!s.standby_triggered) {
@@ -91,6 +95,7 @@ void OnIdleTick(lv_timer_t* /*timer*/) {
         }
         return;
     }
+#endif
 
     if (lv_tick_elaps(s.last_status_log_tick) < kStatusLogIntervalMs) {
         return;

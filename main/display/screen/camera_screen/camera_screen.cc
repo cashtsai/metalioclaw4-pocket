@@ -38,7 +38,12 @@
 
 #include "IOExpander.hpp"
 #include "SdCardManager.hpp"
+#include "sdkconfig.h"
+#if CONFIG_POCKET_DEDICATED_MODE
+#include "pocket_screen/pocket_screen.h"
+#else
 #include "home_screen/home_screen.h"
+#endif
 #include "jpg/image_to_jpeg.h"
 #include "screen_util.h"
 
@@ -1193,9 +1198,14 @@ void OnSwipeBack() {
         lv_indev_wait_release(indev);
     }
     lv_obj_t* old_scr = lv_screen_active();
-    lv_obj_t* home    = HomeScreen::Create();
-    lv_screen_load(home);
-    if (old_scr != nullptr && old_scr != home) {
+#if CONFIG_POCKET_DEDICATED_MODE
+    lv_obj_t* next = PocketScreen::Create();
+    screen_attach_lifecycle(next, PocketScreen::LifecycleCallback);
+#else
+    lv_obj_t* next = HomeScreen::Create();
+#endif
+    lv_screen_load(next);
+    if (old_scr != nullptr && old_scr != next) {
         lv_obj_delete_async(old_scr);
     }
 }

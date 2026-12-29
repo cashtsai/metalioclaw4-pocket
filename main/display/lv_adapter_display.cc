@@ -14,8 +14,10 @@
 #include "mmap_generate_resources.h"
 
 #include "screen/boot_screen/boot_screen.h"
+#if !CONFIG_POCKET_DEDICATED_MODE
 #include "screen/chat_screen/chat_screen.h"
 #include "screen/digital_people_screen/digital_people_screen.h"
+#endif
 #include "screen/home_screen/home_screen.h"
 #include "screen/pocket_screen/pocket_screen.h"
 
@@ -204,12 +206,16 @@ void LVAdapterDisplay::SetEmotion(const char* const emotion) {
     //    SetChatMessage 共用，确保 lv_eaf_set_src 与屏幕生命周期互斥。
     //    屏幕不在前台时 SetEmotion 只更新静态缓存，下次 Create / 切到
     //    表情模式再加载，故无需判断 IsActive()。
+#if !CONFIG_POCKET_DEDICATED_MODE
     if (esp_lv_adapter_lock(-1) != ESP_OK) {
         return;
     }
     DigitalPeopleScreen::SetEmotion(category);
     ChatScreen::SetEmotion(emotion != nullptr ? emotion : "neutral");
     esp_lv_adapter_unlock();
+#else
+    (void)category;  // 專用機:沒有聊天/數字人屏,表情直接丟棄
+#endif
 }
 
 void LVAdapterDisplay::SetChatMessage(const char* const role, const char* const content) {
@@ -231,6 +237,7 @@ void LVAdapterDisplay::SetChatMessage(const char* const role, const char* const 
     //   1) 聊天屏在前台 -> 历史滚动气泡（双侧）。
     //   2) 数字人屏在前台 -> user 走底部气泡，bot 走 gif 左上方气泡。
     //   3) 其它屏 -> 直接丢弃，避免在后台无界堆积。
+#if !CONFIG_POCKET_DEDICATED_MODE
     const bool chat_active = ChatScreen::IsActive();
     const bool dp_active   = DigitalPeopleScreen::IsActive();
     if (!chat_active && !dp_active) {
@@ -251,6 +258,7 @@ void LVAdapterDisplay::SetChatMessage(const char* const role, const char* const 
         }
     }
     esp_lv_adapter_unlock();
+#endif
 }
 
 void LVAdapterDisplay::SetStatus(const char* const status) {}

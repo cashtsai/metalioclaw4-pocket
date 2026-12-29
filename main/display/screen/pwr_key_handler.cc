@@ -11,9 +11,12 @@
 #include "IOExpander.hpp"
 #include "application.h"
 #include "display_sleep.h"
+#include "power_control.h"
+#if !CONFIG_POCKET_DEDICATED_MODE
 #include "home_screen/home_screen.h"
 #include "standby_screen/standby_screen.h"
 #include "usb_extend_screen.h"
+#endif
 
 namespace {
 
@@ -29,10 +32,12 @@ const char* s_stack[kMaxStack] = {};
 int s_depth = 0;
 bool s_inited = false;
 
+#if !CONFIG_POCKET_DEDICATED_MODE
 bool IsChatToggleScreen(const char* name) {
     return std::strcmp(name, "chat") == 0 ||
            std::strcmp(name, "digital_people") == 0;
 }
+#endif
 
 void StackPush(const char* name) {
     if (name == nullptr || name[0] == '\0') {
@@ -66,9 +71,11 @@ const char* StackTop() {
     return s_depth > 0 ? s_stack[s_depth - 1] : kNoneScreen;
 }
 
+#if !CONFIG_POCKET_DEDICATED_MODE
 void OnEnterStandbyAsync(void* /*arg*/) { StandbyScreen::Show(); }
 
 void OnLeaveStandbyAsync(void* /*arg*/) { StandbyScreen::ReturnHome(); }
+#endif
 
 void OnShortPress() {
     const char* screen = PwrKey_ActiveScreen();
@@ -81,20 +88,19 @@ void OnShortPress() {
         return;
     }
 
-    // 副屏 USB 扩展运行中：短按退出扩展显示（LVGL 可能已 pause）
-    if (usb_extend_screen_is_running()) {
-        ESP_LOGI(TAG, "dispatch: stop USB extend screen");
-        usb_extend_screen_stop();
-        return;
-    }
-
 #if CONFIG_POCKET_DEDICATED_MODE
     // Pocket 專用機：任何畫面短按一律熄屏休眠（SSE/哨兵照常在跑，
     // 新核准由 ChimeAndWake 自動點亮）。
     ESP_LOGI(TAG, "dispatch: enter display sleep (pocket dedicated)");
     DisplaySleep_Enter();
     return;
-#endif
+#else
+    // 副屏 USB 扩展运行中：短按退出扩展显示（LVGL 可能已 pause）
+    if (usb_extend_screen_is_running()) {
+        ESP_LOGI(TAG, "dispatch: stop USB extend screen");
+        usb_extend_screen_stop();
+        return;
+    }
 
     if (std::strcmp(screen, kHomeScreen) == 0) {
         ESP_LOGI(TAG, "dispatch: enter standby_screen");
@@ -121,10 +127,11 @@ void OnShortPress() {
     }
 
     ESP_LOGI(TAG, "dispatch: no-op (screen has no short-press action)");
+#endif
 }
 
 void OnLongPressAsync(void* /*arg*/) {
-    HomeScreen::ShowPowerOptionsDialog();
+    PowerControl_ShowPowerDialog();
 }
 
 void OnLongPress() {
