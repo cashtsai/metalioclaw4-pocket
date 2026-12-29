@@ -193,8 +193,11 @@ void SaveSnapshot(const DashSnapshot& snap) {
                  p.prov.c_str(), p.working, p.needs, p.idle, p.unread ? 1 : 0);
         provs += pb;
     }
-    snprintf(buf, sizeof(buf), "v1|%lld|%d|%s|%d:%d:%d:%d:%d:%d|%d:%d|%d:%d:%d:%d:%d",
-             (long long)snap.epoch, snap.pending_total, provs.c_str(),
+    // 注意:newlib-nano printf(CONFIG_LIBC_NEWLIB_NANO_FORMAT)不支援
+    // %lld!參數會錯位,後面的 %s 直接拿到垃圾指標 → Load fault 開機循環
+    // (v1.1.0/v1.1.1 災情根因)。epoch 到 2038 前都在 32 位內,用 %ld。
+    snprintf(buf, sizeof(buf), "v1|%ld|%d|%s|%d:%d:%d:%d:%d:%d|%d:%d|%d:%d:%d:%d:%d",
+             (long)snap.epoch, snap.pending_total, provs.c_str(),
              snap.cl_avail?1:0, snap.cl_official?1:0, snap.cl_5h?1:0, snap.cl_5h_pct,
              snap.cl_7d?1:0, snap.cl_7d_pct,
              snap.cx_avail?1:0, snap.cx_pct,
