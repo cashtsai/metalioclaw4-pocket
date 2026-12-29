@@ -2,11 +2,14 @@
 
 #include <cstring>
 
+#include "sdkconfig.h"
+
 #include "esp_log.h"
 #include "lvgl.h"
 
 #include "IOExpander.hpp"
 #include "application.h"
+#include "display_sleep.h"
 #include "home_screen/home_screen.h"
 #include "standby_screen/standby_screen.h"
 #include "usb_extend_screen.h"
@@ -70,12 +73,27 @@ void OnShortPress() {
     const char* screen = PwrKey_ActiveScreen();
     ESP_LOGI(TAG, "short-press on screen=%s (depth=%d)", screen, s_depth);
 
+    // 熄屏休眠中：短按點亮
+    if (DisplaySleep_IsAsleep()) {
+        ESP_LOGI(TAG, "dispatch: wake from display sleep");
+        DisplaySleep_Exit();
+        return;
+    }
+
     // 副屏 USB 扩展运行中：短按退出扩展显示（LVGL 可能已 pause）
     if (usb_extend_screen_is_running()) {
         ESP_LOGI(TAG, "dispatch: stop USB extend screen");
         usb_extend_screen_stop();
         return;
     }
+
+#if CONFIG_POCKET_DEDICATED_MODE
+    // Pocket 專用機：任何畫面短按一律熄屏休眠（SSE/哨兵照常在跑，
+    // 新核准由 ChimeAndWake 自動點亮）。
+    ESP_LOGI(TAG, "dispatch: enter display sleep (pocket dedicated)");
+    DisplaySleep_Enter();
+    return;
+#endif
 
     if (std::strcmp(screen, kHomeScreen) == 0) {
         ESP_LOGI(TAG, "dispatch: enter standby_screen");
@@ -104,6 +122,14 @@ void OnLongPressAsync(void* /*arg*/) {
 
 void OnLongPress() {
     const char* screen = PwrKey_ActiveScreen();
+
+    // 熄屏休眠中：長按只點亮，不彈關機選單（避免選單開在黑幕底下）。
+    if (DisplaySleep_IsAsleep()) {
+        ESP_LOGI(TAG, "long-press: wake from display sleep only");
+        DisplaySleep_Exit();
+        return;
+    }
+
     ESP_LOGI(TAG, "long-press %ums on screen=%s -> power dialog",
              static_cast<unsigned>(kLongPressMs), screen);
     lv_async_call(OnLongPressAsync, nullptr);

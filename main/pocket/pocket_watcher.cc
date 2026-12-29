@@ -14,6 +14,7 @@
 #include "assets/lang_config.h"
 #include "backlight.h"
 #include "board.h"
+#include "display_sleep.h"
 #include "pocket_client.h"
 #include "pocket_store.h"
 
@@ -43,6 +44,7 @@ void SetupTime() {
 
 void ChimeAndWake(const char* why) {
     ESP_LOGI(TAG, "chime + wake: %s", why);
+    DisplaySleep_Exit();  // 熄屏休眠中也要點亮(no-op when awake)
     auto* backlight = Board::GetInstance().GetBacklight();
     if (backlight != nullptr) backlight->RestoreBrightness();
     Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
