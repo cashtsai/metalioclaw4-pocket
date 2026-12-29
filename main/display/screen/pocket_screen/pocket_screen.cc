@@ -426,12 +426,39 @@ void MarkSync(bool ok) {
     if (ok) s_last_sync_us = esp_timer_get_time();
 }
 
-// SSE 差分後的視圖重建(LVGL task 上下文;lv_async_call 排進來)
-void RosterRebuildAsync(void*) {
+// 儀表板時鐘(建卡時立即填 + StatusBarTick 每秒更新)
+void UpdateDashClock() {
+    if (s_dash_clock == nullptr || s_view != kViewDashboard) return;
+    time_t now = time(nullptr);
+    struct tm tm_info;
+    localtime_r(&now, &tm_info);
+    if (tm_info.tm_year + 1900 >= 2025) {
+        static const char* kWeek[] = {"日", "一", "二", "三", "四", "五", "六"};
+        char dbuf[64];
+        snprintf(dbuf, sizeof(dbuf), "%02d:%02d · %d月%d日 週%s", tm_info.tm_hour,
+                 tm_info.tm_min, tm_info.tm_mon + 1, tm_info.tm_mday,
+                 kWeek[tm_info.tm_wday]);
+        lv_label_set_text(s_dash_clock, dbuf);
+    } else {
+        lv_label_set_text(s_dash_clock, "--:--");
+    }
+}
+
+// SSE 差分後的視圖重建:800ms 合併節流。roster 事件密集時(session
+// 活躍期幾秒一發)每發整頁重建會讓儀表板一直閃(時鐘被洗掉重讀)。
+lv_timer_t* s_roster_rebuild_timer = nullptr;
+void RosterRebuildTimerCb(lv_timer_t*) {
+    s_roster_rebuild_timer = nullptr;  // repeat_count=1,LVGL 自刪
     if (!ScreenAlive()) return;
     if (s_qr_overlay != nullptr) return;  // 掃碼中別把 overlay 砍了
     if (s_view == kViewDashboard) BuildBody();
     else if (s_view == kViewSessions) RebuildSessionList();
+}
+void RosterRebuildAsync(void*) {
+    if (!ScreenAlive()) return;
+    if (s_roster_rebuild_timer != nullptr) return;  // 已排程,事件合併
+    s_roster_rebuild_timer = lv_timer_create(RosterRebuildTimerCb, 800, nullptr);
+    lv_timer_set_repeat_count(s_roster_rebuild_timer, 1);
 }
 
 // roster SSE 差分(SSE task 上下文呼叫;這裡自己拿 LVGL 鎖)。
@@ -1231,6 +1258,7 @@ void BuildDashboard(lv_obj_t* body) {
     lv_obj_set_width(hs, 520);  // 右側讓位給掃碼+齒輪兩顆圓鈕
     s_dash_clock = MakeLabel(hero, "--:--", &font_puhui_20_4, t.muted);
     lv_obj_align(s_dash_clock, LV_ALIGN_BOTTOM_LEFT, 2, 0);
+    UpdateDashClock();  // 立刻填好,別讓 SSE 重建把時鐘洗成 --:-- 空窗
     // 齒輪 → 設定(設定入口收進 hero 右側)
     lv_obj_t* gear = lv_button_create(hero);
     lv_obj_set_size(gear, 56, 56);
@@ -2144,18 +2172,7 @@ void StatusBarTick(lv_timer_t*) {
         snprintf(buf, sizeof(buf), "--:--");
     }
     if (s_sb_time != nullptr) lv_label_set_text(s_sb_time, buf);
-    if (s_dash_clock != nullptr && s_view == kViewDashboard) {
-        if (tm_info.tm_year + 1900 >= 2025) {
-            static const char* kWeek[] = {"日", "一", "二", "三", "四", "五", "六"};
-            char dbuf[64];
-            snprintf(dbuf, sizeof(dbuf), "%02d:%02d · %d月%d日 週%s", tm_info.tm_hour,
-                     tm_info.tm_min, tm_info.tm_mon + 1, tm_info.tm_mday,
-                     kWeek[tm_info.tm_wday]);
-            lv_label_set_text(s_dash_clock, dbuf);
-        } else {
-            lv_label_set_text(s_dash_clock, buf);
-        }
-    }
+    UpdateDashClock();
     int level = 0;
     bool charging = false, discharging = false;
     if (s_sb_batt != nullptr) {
@@ -2339,6 +2356,10 @@ void PocketScreen::LifecycleCallback(screen_lifecycle_event_t event) {
         if (s_sb_timer != nullptr) {
             lv_timer_delete(s_sb_timer);
             s_sb_timer = nullptr;
+        }
+        if (s_roster_rebuild_timer != nullptr) {
+            lv_timer_delete(s_roster_rebuild_timer);
+            s_roster_rebuild_timer = nullptr;
         }
         s_scr = nullptr;
         s_body = nullptr;
