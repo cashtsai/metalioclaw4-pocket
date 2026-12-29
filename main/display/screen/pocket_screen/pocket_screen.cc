@@ -16,6 +16,7 @@
 #include "freertos/task.h"
 
 #include "application.h"
+#include "assets/lang_config.h"
 #include "audio_codec.h"
 #include "audio_service.h"
 #include "backlight.h"
@@ -1092,6 +1093,32 @@ void OnBrightnessChanged(lv_event_t* e) {
     if (backlight != nullptr) backlight->SetBrightness(static_cast<uint8_t>(v), true);
 }
 
+void OnVolumeChanged(lv_event_t* e) {
+    lv_obj_t* slider = static_cast<lv_obj_t*>(lv_event_get_target(e));
+    int v = lv_slider_get_value(slider);
+    AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+    if (codec == nullptr) return;
+    codec->SetOutputVolume(v);  // 內部落 NVS audio/output_volume
+    // 放一聲提示鈴讓人聽到這個音量多大
+    if (v > 0) Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
+}
+
+void OnMuteClicked(lv_event_t*) {
+    AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+    if (codec == nullptr) return;
+    Settings s("pocket", true);
+    if (codec->output_volume() > 0) {
+        s.SetInt("premute", codec->output_volume());  // 記住靜音前音量
+        codec->SetOutputVolume(0);
+    } else {
+        int prev = s.GetInt("premute", 70);
+        if (prev <= 0) prev = 70;
+        codec->SetOutputVolume(prev);
+        Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
+    }
+    SwitchView(kViewSettings);  // 重建以更新鈕字與滑桿
+}
+
 void OnProviderTileClicked(lv_event_t* e) {
     const char* prov = static_cast<const char*>(lv_event_get_user_data(e));
     if (prov == nullptr) return;
@@ -1906,6 +1933,34 @@ void BuildSettingsView(lv_obj_t* parent) {
     lv_obj_align(theme_btn, LV_ALIGN_BOTTOM_LEFT, 0, 0);
     lv_obj_t* theme_hint = MakeLabel(disp, "點一下換主題", &font_puhui_20_4, t.faint);
     lv_obj_align(theme_hint, LV_ALIGN_BOTTOM_LEFT, 166, -14);
+
+    // 3.2) 聲音:音量滑桿 + 靜音切換(音量存 NVS,重開機保留)
+    AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+    const int cur_vol = codec ? codec->output_volume() : 70;
+    lv_obj_t* snd = MakeCard(s_list, 672);
+    lv_obj_set_height(snd, 120);
+    lv_obj_t* sl_title = MakeLabel(snd, "聲音", &font_puhui_20_4, t.muted);
+    lv_obj_align(sl_title, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_t* vol_lbl = MakeLabel(snd, "音量", &font_puhui_20_4, t.text);
+    lv_obj_align(vol_lbl, LV_ALIGN_TOP_LEFT, 0, 42);
+    lv_obj_t* vslider = lv_slider_create(snd);
+    lv_obj_set_size(vslider, 360, 14);
+    lv_obj_align(vslider, LV_ALIGN_TOP_LEFT, 100, 52);
+    lv_slider_set_range(vslider, 0, 100);
+    lv_slider_set_value(vslider, cur_vol, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(vslider, lv_color_hex(t.accent), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(vslider, lv_color_hex(t.accent), LV_PART_KNOB);
+    lv_obj_set_style_bg_color(vslider, lv_color_hex(t.sunken), LV_PART_MAIN);
+    lv_obj_add_event_cb(vslider, OnVolumeChanged, LV_EVENT_RELEASED, nullptr);
+    const bool muted = cur_vol <= 0;
+    lv_obj_t* mute_btn = MakeButton(snd, muted ? "解除靜音" : "靜音", OnMuteClicked,
+                                    muted ? t.accent_surface : t.raised, t.text,
+                                    150, 52);
+    lv_obj_align(mute_btn, LV_ALIGN_RIGHT_MID, 0, 8);
+    if (muted) {
+        lv_obj_set_style_border_width(mute_btn, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(mute_btn, lv_color_hex(t.accent), LV_PART_MAIN);
+    }
 
     // 3.5) 儀表板磚(最多 4)
     lv_obj_t* tiles_card = MakeCard(s_list, 672);
