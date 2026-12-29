@@ -36,6 +36,39 @@ void Clear() {
     s.EraseAll();
 }
 
+std::vector<std::string> TileProviders() {
+    Settings s("pocket");
+    std::string csv = s.GetString("tiles");
+    if (csv.empty()) csv = "cc2,codex,hermes,openclaw";  // 預設
+    std::vector<std::string> out;
+    if (csv == "-") return out;  // 全不選的哨兵值
+    size_t pos = 0;
+    while (pos <= csv.size() && out.size() < 4) {
+        size_t comma = csv.find(',', pos);
+        std::string item = csv.substr(pos, comma == std::string::npos
+                                               ? std::string::npos
+                                               : comma - pos);
+        if (!item.empty()) out.push_back(item);
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return out;
+}
+
+void SetTileProviders(const std::vector<std::string>& provs) {
+    std::string csv;
+    size_t n = 0;
+    for (const auto& p : provs) {
+        if (p.empty()) continue;
+        if (++n > 4) break;
+        if (!csv.empty()) csv += ",";
+        csv += p;
+    }
+    if (csv.empty()) csv = "-";  // 與「未設定(用預設)」區隔
+    Settings s("pocket", true);
+    s.SetString("tiles", csv);
+}
+
 std::vector<std::string> CandidateHosts() {
     std::vector<std::string> hosts;
     Settings s("pocket");

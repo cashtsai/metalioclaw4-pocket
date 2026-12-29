@@ -24,4 +24,8 @@ void Clear();
 // 配對時要嘗試的 base URL 清單(優先序)。已配對時第一項是存檔 host。
 std::vector<std::string> CandidateHosts();
 
+// 儀表板磚(有序,最多 4;NVS pocket/tiles,CSV)。預設 cc2,codex,hermes,openclaw。
+std::vector<std::string> TileProviders();
+void SetTileProviders(const std::vector<std::string>& provs);
+
 }  // namespace pocket

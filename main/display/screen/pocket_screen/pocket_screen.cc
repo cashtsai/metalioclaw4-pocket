@@ -21,6 +21,7 @@
 #include "bluetooth_screen/bluetooth_screen.h"
 #include "board.h"
 #include "esp_app_desc.h"
+#include "font_awesome.h"
 #include "home_screen/home_screen.h"
 #include "network_screen/network_screen.h"
 #include "ota.h"
@@ -34,6 +35,7 @@
 LV_FONT_DECLARE(font_puhui_20_4);
 LV_FONT_DECLARE(font_puhui_30_4);
 LV_FONT_DECLARE(font_puhui_number_50_4);
+LV_FONT_DECLARE(font_awesome_20_4);
 
 namespace {
 
@@ -79,6 +81,7 @@ std::atomic<bool> s_action_busy{false};
 std::atomic<uint32_t> s_refresh_gen{0};
 std::atomic<bool> s_refresh_busy{false};
 std::atomic<int64_t> s_refresh_started_us{0};
+std::atomic<int> s_refresh_inflight{0};  // 在跑的刷新任務數(上限 2,防堆疊吃光堆)
 std::string s_code_for_worker;
 std::string s_decide_id;
 std::string s_decide_key;
@@ -93,6 +96,7 @@ void RebuildSessionList();
 void RebuildDetailCards();
 void StartRefresh();
 void ForceRefresh();
+void SwitchView(View v);
 
 bool ScreenAlive() { return s_scr != nullptr && lv_screen_active() == s_scr; }
 
@@ -299,6 +303,7 @@ bool RefreshGenCurrent(void* arg) {
 
 void FinishRefresh(void* arg) {
     if (RefreshGenCurrent(arg)) s_refresh_busy = false;
+    s_refresh_inflight.fetch_sub(1);
 }
 
 void MarkSync(bool ok) {
@@ -411,6 +416,10 @@ void RefreshCardsTask(void* arg) {
 void ForceRefresh() {
     // 設定/藍牙頁不碰 bridge。
     if (s_view == kViewSettings || s_view == kViewBluetooth) return;
+    // 在跑的任務 ≥2 就不再疊(16KB 棧+TLS 緩衝會把內部堆吃光,
+    // 曾觀測到歷史最低 15KB);每個任務畫面前都會驗 s_view,舊結果
+    // 不會畫錯視圖,輪詢稍後自然補上。
+    if (s_refresh_inflight.load() >= 2) return;
     uint32_t gen = s_refresh_gen.fetch_add(1) + 1;
     s_refresh_busy = true;
     s_refresh_started_us = esp_timer_get_time();
@@ -418,10 +427,12 @@ void ForceRefresh() {
     if (s_view == kViewApprovals) fn = RefreshApprovalsTask;
     else if (s_view == kViewSessions) fn = RefreshRosterTask;
     else if (s_view == kViewDetail) fn = RefreshCardsTask;
+    s_refresh_inflight.fetch_add(1);
     if (xTaskCreate(fn, "pocket_refresh", 16384,
                     reinterpret_cast<void*>(static_cast<uintptr_t>(gen)), 5,
                     nullptr) != pdPASS) {
         s_refresh_busy = false;
+        s_refresh_inflight.fetch_sub(1);
     }
 }
 
@@ -754,7 +765,13 @@ void OtaWorkerTask(void*) {
     ESP_LOGI(TAG, "manual OTA from %s", url.c_str());
     Ota ota;
     bool ok = Application::GetInstance().UpgradeFirmware(ota, url);
-    if (!ok) PostStatus("OTA 失敗,維持目前版本", pocket::T().danger);
+    if (!ok) {
+        PostStatus("OTA 失敗,維持目前版本", pocket::T().danger);
+        if (esp_lv_adapter_lock(-1) == ESP_OK) {
+            if (ScreenAlive()) ArmPollTimer(10000);  // 失敗才需要恢復輪詢
+            esp_lv_adapter_unlock();
+        }
+    }
     s_action_busy = false;
     vTaskDelete(nullptr);
 }
@@ -762,8 +779,11 @@ void OtaWorkerTask(void*) {
 void OnOtaClicked(lv_event_t*) {
     if (s_action_busy || s_rec_active) return;
     s_action_busy = true;
+    // OTA 期間停輪詢:下載要大塊緩衝+TLS,再疊刷新任務會把堆榨乾。
+    StopPollTimer();
     if (xTaskCreate(OtaWorkerTask, "pocket_ota", 24576, nullptr, 5, nullptr) != pdPASS) {
         s_action_busy = false;
+        ArmPollTimer(10000);
     }
 }
 
@@ -780,20 +800,28 @@ void OnThemeClicked(lv_event_t*) {
 void OnUnpairClicked(lv_event_t*) {
     if (s_action_busy) return;
     pocket::Clear();
-    s_view = kViewDashboard;
-    BuildBody();
+    SwitchView(kViewDashboard);  // async:不在事件回呼裡拆自己
 }
 
 // ---------------------------------------------------------------------------
 // 導航
 // ---------------------------------------------------------------------------
-void SwitchView(View v) {
+// 真正的切頁:只能在 LVGL timer/async 上下文呼叫(不能在事件回呼裡
+// 直接跑——BuildBody 會 lv_obj_clean 掉「正在處理點擊事件的那顆按鈕」,
+// 這是「按返回沒反應/卡死」的高風險路徑)。
+void DoSwitchView(void* param) {
+    if (s_scr == nullptr || s_body == nullptr) return;
+    View v = static_cast<View>(reinterpret_cast<intptr_t>(param));
     if (s_view == kViewBluetooth && v != kViewBluetooth) {
         BluetoothScreen::ResetUi();  // 離開藍牙頁先清它的 UI 參照
     }
     s_view = v;
     BuildBody();
     if (pocket::IsPaired()) ForceRefresh();
+}
+
+void SwitchView(View v) {
+    lv_async_call(DoSwitchView, reinterpret_cast<void*>(static_cast<intptr_t>(v)));
 }
 
 void OnGoApprovals(lv_event_t*) { SwitchView(kViewApprovals); }
@@ -924,8 +952,25 @@ void BuildDashboard(lv_obj_t* body) {
     }
     lv_obj_t* hs = MakeLabel(hero, hbuf, &font_puhui_30_4, hcolor);
     lv_obj_align(hs, LV_ALIGN_TOP_LEFT, 2, 0);
+    lv_label_set_long_mode(hs, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(hs, 570);
     s_dash_clock = MakeLabel(hero, "--:--", &font_puhui_20_4, t.muted);
     lv_obj_align(s_dash_clock, LV_ALIGN_BOTTOM_LEFT, 2, 0);
+    // 齒輪 → 設定(設定入口收進 hero 右側)
+    lv_obj_t* gear = lv_button_create(hero);
+    lv_obj_set_size(gear, 56, 56);
+    lv_obj_align(gear, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_set_style_bg_color(gear, lv_color_hex(t.raised), LV_PART_MAIN);
+    lv_obj_set_style_radius(gear, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(gear, 0, LV_PART_MAIN);
+    lv_obj_set_style_border_color(gear, lv_color_hex(t.border), LV_PART_MAIN);
+    lv_obj_set_style_border_width(gear, 1, LV_PART_MAIN);
+    lv_obj_t* gear_lbl = lv_label_create(gear);
+    lv_label_set_text(gear_lbl, FONT_AWESOME_GEAR);
+    lv_obj_set_style_text_font(gear_lbl, &font_awesome_20_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(gear_lbl, lv_color_hex(t.muted), LV_PART_MAIN);
+    lv_obj_center(gear_lbl);
+    lv_obj_add_event_cb(gear, OnGoSettings, LV_EVENT_CLICKED, nullptr);
 
     // 2) 核准警示卡(固定位置,靠顏色切換;CIS:紅是訊號不是地毯)
     lv_obj_t* appr = MakeCard(col, 688);
@@ -939,12 +984,12 @@ void BuildDashboard(lv_obj_t* body) {
         MakeLeftStrip(appr, t.warning);
 
         lv_obj_t* title = MakeLabel(appr, "待審核", &font_puhui_30_4, t.text);
-        lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, 2);
+        lv_obj_align(title, LV_ALIGN_LEFT_MID, 0, 0);
 
         // Star Yellow 計數徽章(膠囊)
         lv_obj_t* badge = lv_obj_create(appr);
         lv_obj_set_size(badge, 64, 44);
-        lv_obj_align(badge, LV_ALIGN_TOP_LEFT, 128, 2);
+        lv_obj_align(badge, LV_ALIGN_LEFT_MID, 128, 0);
         lv_obj_set_style_bg_color(badge, lv_color_hex(t.amber), LV_PART_MAIN);
         lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, LV_PART_MAIN);
         lv_obj_set_style_radius(badge, LV_RADIUS_CIRCLE, LV_PART_MAIN);
@@ -958,18 +1003,9 @@ void BuildDashboard(lv_obj_t* body) {
 
         lv_obj_t* go = MakeButton(appr, "審核中心 ›", OnGoApprovals,
                                   t.accent, t.on_accent, 190, 52);
-        lv_obj_align(go, LV_ALIGN_TOP_RIGHT, 0, 0);
-
-        int y = 62;
-        for (size_t i = 0; i < s_approvals.size() && i < 3; ++i) {
-            lv_obj_t* row = MakeLabel(appr, ("· " + s_approvals[i].title).c_str(),
-                                      &font_puhui_20_4, t.muted);
-            lv_obj_align(row, LV_ALIGN_TOP_LEFT, 0, y);
-            lv_label_set_long_mode(row, LV_LABEL_LONG_DOT);
-            lv_obj_set_width(row, 640);
-            y += 34;
-        }
-        lv_obj_set_height(appr, y + 28);
+        lv_obj_align(go, LV_ALIGN_RIGHT_MID, 0, 0);
+        // 固定一列高(預覽內容進審核中心看),儀表板才塞得下四磚不捲動
+        lv_obj_set_height(appr, 84);
     } else {
         lv_obj_t* dot = MakeDot(appr, 12, pending == 0 ? t.success : t.faint);
         lv_obj_align(dot, LV_ALIGN_LEFT_MID, 2, 0);
@@ -991,18 +1027,23 @@ void BuildDashboard(lv_obj_t* body) {
     lv_obj_set_style_pad_row(grid, 12, LV_PART_MAIN);
     lv_obj_remove_flag(grid, LV_OBJ_FLAG_SCROLLABLE);
 
-    static const char* kProvs[] = {"cc2", "codex", "hermes", "openclaw", "gemini", "grok"};
-    for (const char* prov : kProvs) {
-        int busy = 0, idle = 0, needs = 0, total = 0;
+    // 磚由設定頁挑選(NVS,最多 4)——選了就畫,0 個 session 也畫。
+    // event user_data 需要穩定位址,留在 static 容器裡(BuildBody 先清
+    // 舊件再重建,舊指標不會再被用)。
+    static std::vector<std::string> s_tile_provs;
+    s_tile_provs = pocket::TileProviders();
+    int tiles_shown = 0;
+    for (const auto& prov_str : s_tile_provs) {
+        if (tiles_shown >= 4) break;
+        ++tiles_shown;
+        const char* prov = prov_str.c_str();
+        int busy = 0, idle = 0, needs = 0;
         for (const auto& si : s_sessions) {
             if (si.provider != prov) continue;
-            ++total;
             if (si.activity == "working") ++busy;
             else if (si.activity == "needs_input") ++needs;
             else ++idle;
         }
-        // cc2/codex 永遠畫;其他只在有 session 時畫(iOS 同規則)
-        if (total == 0 && strcmp(prov, "cc2") != 0 && strcmp(prov, "codex") != 0) continue;
 
         lv_obj_t* tile = lv_obj_create(grid);
         lv_obj_set_size(tile, 338, 148);
@@ -1050,18 +1091,23 @@ void BuildDashboard(lv_obj_t* body) {
         lv_obj_t* cl = MakeLabel(tile, cnts, &font_puhui_20_4, t.muted);
         lv_obj_align(cl, LV_ALIGN_BOTTOM_LEFT, 0, 0);
     }
+    if (tiles_shown == 0) {
+        lv_obj_t* hint = MakeLabel(grid, "還沒挑磚 · 到設定「儀表板磚」選最多 4 個",
+                                   &font_puhui_20_4, t.muted);
+        lv_obj_set_width(hint, 688);
+    }
 
-    // 4) 系統健康 + 工具
+    // 4) 系統健康(一列;主題/更新等工具都在設定頁)
     lv_obj_t* health = MakeCard(col, 688);
-    lv_obj_set_height(health, 116);
+    lv_obj_set_height(health, 72);
     lv_obj_t* bdot = MakeDot(health, 10, s_bridge_ok ? t.success : t.danger);
-    lv_obj_align(bdot, LV_ALIGN_TOP_LEFT, 2, 8);
+    lv_obj_align(bdot, LV_ALIGN_LEFT_MID, 2, 0);
     auto info = pocket::Load();
     std::string hostline = "Bridge · " + (info.host.empty() ? "未配對" : info.host);
     lv_obj_t* hl = MakeLabel(health, hostline.c_str(), &font_puhui_20_4, t.muted);
-    lv_obj_align(hl, LV_ALIGN_TOP_LEFT, 24, 2);
+    lv_obj_align(hl, LV_ALIGN_LEFT_MID, 24, 0);
     lv_label_set_long_mode(hl, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(hl, 420);
+    lv_obj_set_width(hl, 440);
 
     std::string sync = "同步 --";
     if (s_last_sync_us > 0) {
@@ -1069,14 +1115,7 @@ void BuildDashboard(lv_obj_t* body) {
         sync = "同步 " + std::to_string(secs) + "s 前";
     }
     lv_obj_t* sl = MakeLabel(health, sync.c_str(), &font_puhui_20_4, t.faint);
-    lv_obj_align(sl, LV_ALIGN_TOP_RIGHT, -2, 2);
-
-    lv_obj_t* theme_btn = MakeButton(health, pocket::T().name, OnThemeClicked,
-                                     t.raised, t.text, 150, 52);
-    lv_obj_align(theme_btn, LV_ALIGN_BOTTOM_LEFT, 0, 0);
-    lv_obj_t* settings_btn = MakeButton(health, "設定", OnGoSettings,
-                                        t.raised, t.text, 150, 52);
-    lv_obj_align(settings_btn, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
+    lv_obj_align(sl, LV_ALIGN_RIGHT_MID, -2, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1375,6 +1414,30 @@ void RebuildDetailCards() {
 // ---------------------------------------------------------------------------
 // 視圖:設定(系統 + Pocket 基礎設定)
 // ---------------------------------------------------------------------------
+// 儀表板磚選擇(最多 4):點一下切換,存 NVS,async 重繪設定頁。
+void OnTileChipClicked(lv_event_t* e) {
+    const char* prov = static_cast<const char*>(lv_event_get_user_data(e));
+    if (prov == nullptr) return;
+    auto tiles = pocket::TileProviders();
+    bool removed = false;
+    for (auto it = tiles.begin(); it != tiles.end(); ++it) {
+        if (*it == prov) { tiles.erase(it); removed = true; break; }
+    }
+    if (!removed) {
+        if (tiles.size() >= 4) {
+            if (s_status != nullptr) {
+                lv_label_set_text(s_status, "最多 4 個磚,先取消一個");
+                lv_obj_set_style_text_color(
+                    s_status, lv_color_hex(pocket::T().warning), LV_PART_MAIN);
+            }
+            return;
+        }
+        tiles.push_back(prov);
+    }
+    pocket::SetTileProviders(tiles);
+    SwitchView(kViewSettings);
+}
+
 void BuildSettingsView(lv_obj_t* parent) {
     const auto& t = pocket::T();
     BuildViewHeader(parent, "設定", OnGoDashboard);
@@ -1434,6 +1497,41 @@ void BuildSettingsView(lv_obj_t* parent) {
     lv_obj_align(theme_btn, LV_ALIGN_BOTTOM_LEFT, 0, 0);
     lv_obj_t* theme_hint = MakeLabel(disp, "點一下換主題", &font_puhui_20_4, t.faint);
     lv_obj_align(theme_hint, LV_ALIGN_BOTTOM_LEFT, 166, -14);
+
+    // 3.5) 儀表板磚(最多 4)
+    lv_obj_t* tiles_card = MakeCard(s_list, 672);
+    lv_obj_set_flex_flow(tiles_card, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_column(tiles_card, 12, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(tiles_card, 12, LV_PART_MAIN);
+    lv_obj_t* tc_title = MakeLabel(tiles_card, "儀表板磚(最多選 4)",
+                                   &font_puhui_20_4, t.muted);
+    lv_obj_set_width(tc_title, 640);  // 占滿一行,chips 從下一行開始
+    auto sel_tiles = pocket::TileProviders();
+    static const char* kAllProvs[] = {"cc2", "codex", "hermes",
+                                      "openclaw", "gemini", "grok"};
+    for (const char* prov : kAllProvs) {
+        bool on = false;
+        for (const auto& x : sel_tiles) {
+            if (x == prov) { on = true; break; }
+        }
+        lv_obj_t* chip = lv_button_create(tiles_card);
+        lv_obj_set_size(chip, LV_SIZE_CONTENT, 52);
+        lv_obj_set_style_pad_hor(chip, 20, LV_PART_MAIN);
+        lv_obj_set_style_radius(chip, 26, LV_PART_MAIN);
+        lv_obj_set_style_shadow_width(chip, 0, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(
+            chip, lv_color_hex(on ? t.accent_surface : t.raised), LV_PART_MAIN);
+        lv_obj_set_style_border_width(chip, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(
+            chip, lv_color_hex(on ? t.accent : t.border), LV_PART_MAIN);
+        lv_obj_t* chip_lbl = lv_label_create(chip);
+        lv_label_set_text(chip_lbl, pocket::ProviderName(prov));
+        lv_obj_set_style_text_font(chip_lbl, &font_puhui_20_4, LV_PART_MAIN);
+        lv_obj_set_style_text_color(chip_lbl, lv_color_hex(t.text), LV_PART_MAIN);
+        lv_obj_center(chip_lbl);
+        lv_obj_add_event_cb(chip, OnTileChipClicked, LV_EVENT_CLICKED,
+                            const_cast<char*>(prov));
+    }
 
     // 4) Pocket
     auto info = pocket::Load();
