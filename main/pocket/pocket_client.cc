@@ -6,6 +6,8 @@
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "mbedtls/base64.h"
 
 namespace pocket {
@@ -55,52 +57,103 @@ std::string JsonEscape(const std::string& in) {
 
 // 統一傳輸層:IDF 原生 esp_http_client(逾時可靠、x509 bundle)。
 // 78__esp-ml307 的手刻 client 在大回應/逾時路徑上會永久卡死,全面棄用。
+//
+// 持久連線:TLS 握手在 ESP32 上要 1-3 秒,是「進儀表板很慢」的主因。
+// 這裡保留單一 keep-alive 連線重複使用,所有請求以互斥鎖序列化;
+// 連線被對端關掉時銷毀重建、同一請求重試一次。
+SemaphoreHandle_t s_http_mutex = nullptr;
+esp_http_client_handle_t s_http = nullptr;
+std::string s_http_base;  // 目前連線的 scheme://host
+
+std::string BaseOf(const std::string& url) {
+    size_t p = url.find("://");
+    if (p == std::string::npos) return url;
+    size_t q = url.find('/', p + 3);
+    return q == std::string::npos ? url : url.substr(0, q);
+}
+
+void DropConnection() {
+    if (s_http != nullptr) {
+        esp_http_client_cleanup(s_http);
+        s_http = nullptr;
+        s_http_base.clear();
+    }
+}
+
 int DoRequest(esp_http_client_method_t method, const std::string& url,
               const std::string& token, const std::string* body,
               std::string* resp, int timeout_ms) {
-    esp_http_client_config_t cfg = {};
-    cfg.url = url.c_str();
-    cfg.timeout_ms = timeout_ms;
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    cfg.buffer_size = 2048;
-    cfg.buffer_size_tx = 2048;
-    cfg.disable_auto_redirect = false;
-    esp_http_client_handle_t h = esp_http_client_init(&cfg);
-    if (h == nullptr) return -1;
-    esp_http_client_set_method(h, method);
-    std::string bearer = "Bearer " + token;
-    if (!token.empty()) esp_http_client_set_header(h, "Authorization", bearer.c_str());
-    esp_http_client_set_header(h, "Accept", "application/json");
-    if (body != nullptr) {
-        esp_http_client_set_header(h, "Content-Type", "application/json");
+    if (s_http_mutex == nullptr) {
+        static SemaphoreHandle_t mtx = xSemaphoreCreateMutex();
+        s_http_mutex = mtx;
     }
+    // 拿不到鎖(前面有長請求,如語音上傳)就當作連不上,輪詢下一輪再來。
+    if (xSemaphoreTake(s_http_mutex, pdMS_TO_TICKS(timeout_ms + 5000)) != pdTRUE) {
+        return -1;
+    }
+    const std::string base = BaseOf(url);
     int status = -1;
-    esp_err_t err = esp_http_client_open(h, body ? body->size() : 0);
-    if (err == ESP_OK) {
-        bool write_ok = true;
-        if (body != nullptr && !body->empty()) {
-            size_t off = 0;
-            while (off < body->size()) {
-                int n = esp_http_client_write(h, body->data() + off,
-                                              body->size() - off);
-                if (n <= 0) { write_ok = false; break; }
-                off += static_cast<size_t>(n);
-            }
+    for (int attempt = 0; attempt < 2 && status < 0; ++attempt) {
+        if (s_http != nullptr && base != s_http_base) DropConnection();
+        if (s_http == nullptr) {
+            esp_http_client_config_t cfg = {};
+            cfg.url = url.c_str();
+            cfg.timeout_ms = timeout_ms;
+            cfg.crt_bundle_attach = esp_crt_bundle_attach;
+            cfg.buffer_size = 2048;
+            cfg.buffer_size_tx = 2048;
+            cfg.disable_auto_redirect = false;
+            cfg.keep_alive_enable = true;
+            s_http = esp_http_client_init(&cfg);
+            if (s_http == nullptr) break;
+            s_http_base = base;
+        } else {
+            esp_http_client_set_url(s_http, url.c_str());
+            esp_http_client_set_timeout_ms(s_http, timeout_ms);
         }
-        if (write_ok && esp_http_client_fetch_headers(h) >= 0) {
-            status = esp_http_client_get_status_code(h);
-            if (resp != nullptr) {
-                char chunk[1024];
-                int n;
-                while ((n = esp_http_client_read(h, chunk, sizeof(chunk))) > 0) {
-                    resp->append(chunk, static_cast<size_t>(n));
+        esp_http_client_set_method(s_http, method);
+        if (!token.empty()) {
+            std::string bearer = "Bearer " + token;
+            esp_http_client_set_header(s_http, "Authorization", bearer.c_str());
+        } else {
+            esp_http_client_delete_header(s_http, "Authorization");
+        }
+        esp_http_client_set_header(s_http, "Accept", "application/json");
+        if (body != nullptr) {
+            esp_http_client_set_header(s_http, "Content-Type", "application/json");
+        }
+        esp_err_t err = esp_http_client_open(s_http, body ? body->size() : 0);
+        if (err == ESP_OK) {
+            bool write_ok = true;
+            if (body != nullptr && !body->empty()) {
+                size_t off = 0;
+                while (off < body->size()) {
+                    int n = esp_http_client_write(s_http, body->data() + off,
+                                                  body->size() - off);
+                    if (n <= 0) { write_ok = false; break; }
+                    off += static_cast<size_t>(n);
                 }
             }
+            if (write_ok && esp_http_client_fetch_headers(s_http) >= 0) {
+                status = esp_http_client_get_status_code(s_http);
+                if (resp != nullptr) {
+                    char chunk[1024];
+                    int n;
+                    while ((n = esp_http_client_read(s_http, chunk, sizeof(chunk))) > 0) {
+                        resp->append(chunk, static_cast<size_t>(n));
+                    }
+                }
+            }
+        } else {
+            ESP_LOGW(TAG, "http open failed: %s", esp_err_to_name(err));
         }
-    } else {
-        ESP_LOGW(TAG, "http open failed: %s", esp_err_to_name(err));
+        if (status < 0) {
+            // keep-alive 連線多半是被對端關了:重建後重試這一次。
+            DropConnection();
+            if (resp != nullptr) resp->clear();
+        }
     }
-    esp_http_client_cleanup(h);
+    xSemaphoreGive(s_http_mutex);
     return status;
 }
 

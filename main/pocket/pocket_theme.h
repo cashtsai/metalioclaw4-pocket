@@ -14,7 +14,8 @@ struct Theme {
     uint32_t bg;           // 畫布
     uint32_t surface;      // 卡片
     uint32_t sunken;       // 下沉面(清單底/輸入框)
-    uint32_t raised;       // 浮起面(hover/選中)
+    uint32_t raised;       // 浮起面(次要鈕底)
+    uint32_t tray;         // 狀態膠囊/skeleton 底(CIS tray)
     uint32_t text;
     uint32_t muted;
     uint32_t faint;
@@ -33,6 +34,7 @@ struct Theme {
     uint32_t prov_codex;
     uint32_t prov_openclaw;
     uint32_t prov_gemini;
+    uint32_t prov_hermes;  // persona-4;紅只留給主按鈕/選取(CIS 紅色紀律)
 };
 
 int ThemeCount();

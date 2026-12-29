@@ -27,6 +27,9 @@
 #include "settings.h"
 
 #include "home_screen/home_screen.h"
+#if CONFIG_POCKET_DEDICATED_MODE
+#include "pocket_screen/pocket_screen.h"
+#endif
 #include "screen_util.h"
 
 LV_FONT_DECLARE(font_puhui_20_4);
@@ -1402,7 +1405,13 @@ void on_swipe_back() {
     lv_indev_t* indev = lv_indev_active();
     if (indev != nullptr) lv_indev_wait_release(indev);
     lv_obj_t* old_scr = lv_screen_active();
+#if CONFIG_POCKET_DEDICATED_MODE
+    // 專用機:WiFi 設定多半從 Pocket 設定頁進來,返回也回 Pocket。
+    lv_obj_t* home = PocketScreen::Create();
+    screen_attach_lifecycle(home, PocketScreen::LifecycleCallback);
+#else
     lv_obj_t* home    = HomeScreen::Create();
+#endif
     lv_screen_load(home);
     if (old_scr != nullptr && old_scr != home) {
         lv_obj_delete_async(old_scr);
