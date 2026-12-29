@@ -2186,6 +2186,16 @@ void PocketScreen::LifecycleCallback(screen_lifecycle_event_t event) {
     if (event == SCREEN_LIFECYCLE_LOAD) {
         ESP_LOGI(TAG, "load");
     } else {
+        // 主題切換 = 先 Create 新畫面、再卸載舊畫面。這個 UNLOAD 若是
+        // 「舊畫面」發的(此刻活躍畫面已經是我們的新畫面),絕不能把
+        // 新畫面剛設好的 statics 清掉——否則 ScreenAlive() 永遠 false,
+        // 所有按鍵處理器一進門就 return,症狀就是「改完主題按什麼都沒
+        // 反應」。真正離開(去 WiFi 設定/管理區)時活躍畫面是別人的,
+        // 清理照常執行。
+        if (ScreenAlive()) {
+            ESP_LOGI(TAG, "stale unload ignored (theme rebuild)");
+            return;
+        }
         ESP_LOGI(TAG, "unload");
         if (s_view == kViewBluetooth) BluetoothScreen::ResetUi();
         pocketqr::Stop();
