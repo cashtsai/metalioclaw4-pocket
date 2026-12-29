@@ -6,6 +6,7 @@
 #include <lvgl.h>
 
 #include "board.h"
+#include "esp_lv_adapter.h"
 
 namespace {
 
@@ -54,7 +55,12 @@ void DisplaySleep_Enter() {
     if (backlight != nullptr) {
         backlight->SetBrightness(0);  // 不落 NVS,RestoreBrightness 可還原
     }
-    lv_async_call(EnterAsync, nullptr);
+    // LVGL 9 公開 API 不自帶鎖;從按鍵/哨兵 task 進來必須拿 adapter 鎖,
+    // 否則與 lv_timer_handler 併發改 timer 鏈表會把整個 UI 弄崩。
+    if (esp_lv_adapter_lock(-1) == ESP_OK) {
+        EnterAsync(nullptr);
+        esp_lv_adapter_unlock();
+    }
 }
 
 void DisplaySleep_Exit() {
@@ -62,7 +68,10 @@ void DisplaySleep_Exit() {
         return;
     }
     ESP_LOGI(TAG, "exit: restore brightness, cover off");
-    lv_async_call(ExitAsync, nullptr);
+    if (esp_lv_adapter_lock(-1) == ESP_OK) {
+        ExitAsync(nullptr);
+        esp_lv_adapter_unlock();
+    }
     auto* backlight = Board::GetInstance().GetBacklight();
     if (backlight != nullptr) {
         backlight->RestoreBrightness();

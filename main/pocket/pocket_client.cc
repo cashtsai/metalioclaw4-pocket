@@ -137,12 +137,12 @@ int DoRequest(esp_http_client_method_t method, const std::string& url,
             }
             if (write_ok && esp_http_client_fetch_headers(s_http) >= 0) {
                 status = esp_http_client_get_status_code(s_http);
-                if (resp != nullptr) {
-                    char chunk[1024];
-                    int n;
-                    while ((n = esp_http_client_read(s_http, chunk, sizeof(chunk))) > 0) {
-                        resp->append(chunk, static_cast<size_t>(n));
-                    }
+                // resp==nullptr 也要排空 body:錯誤回應的 JSON 殘留在
+                // keep-alive 連線上會讓下一個請求讀到髒資料。
+                char chunk[1024];
+                int n;
+                while ((n = esp_http_client_read(s_http, chunk, sizeof(chunk))) > 0) {
+                    if (resp != nullptr) resp->append(chunk, static_cast<size_t>(n));
                 }
             }
         } else {

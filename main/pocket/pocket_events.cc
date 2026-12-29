@@ -166,7 +166,9 @@ void StopRosterSse() { s_run = false; }
 
 bool RosterSseHealthy() {
     if (!s_run.load() || !s_task_alive.load()) return false;
-    return (esp_timer_get_time() - s_last_byte_us.load()) < 10LL * 1000 * 1000;
+    const int64_t last = s_last_byte_us.load();
+    if (last == 0) return false;  // 還沒收過任何 byte,不能謊稱「即時」
+    return (esp_timer_get_time() - last) < 10LL * 1000 * 1000;
 }
 
 bool ProbeSse(const std::string& base, const std::string& token, int* latency_ms) {

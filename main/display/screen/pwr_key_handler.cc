@@ -5,6 +5,7 @@
 #include "sdkconfig.h"
 
 #include "esp_log.h"
+#include "esp_lv_adapter.h"
 #include "lvgl.h"
 
 #include "IOExpander.hpp"
@@ -97,13 +98,19 @@ void OnShortPress() {
 
     if (std::strcmp(screen, kHomeScreen) == 0) {
         ESP_LOGI(TAG, "dispatch: enter standby_screen");
-        lv_async_call(OnEnterStandbyAsync, nullptr);
+        if (esp_lv_adapter_lock(-1) == ESP_OK) {
+            lv_async_call(OnEnterStandbyAsync, nullptr);
+            esp_lv_adapter_unlock();
+        }
         return;
     }
 
     if (std::strcmp(screen, "standby") == 0) {
         ESP_LOGI(TAG, "dispatch: leave standby -> home");
-        lv_async_call(OnLeaveStandbyAsync, nullptr);
+        if (esp_lv_adapter_lock(-1) == ESP_OK) {
+            lv_async_call(OnLeaveStandbyAsync, nullptr);
+            esp_lv_adapter_unlock();
+        }
         return;
     }
 
@@ -132,7 +139,11 @@ void OnLongPress() {
 
     ESP_LOGI(TAG, "long-press %ums on screen=%s -> power dialog",
              static_cast<unsigned>(kLongPressMs), screen);
-    lv_async_call(OnLongPressAsync, nullptr);
+    // LVGL 公開 API 不自帶鎖:按鍵 task 插 async timer 必須拿 adapter 鎖。
+    if (esp_lv_adapter_lock(-1) == ESP_OK) {
+        lv_async_call(OnLongPressAsync, nullptr);
+        esp_lv_adapter_unlock();
+    }
 }
 
 }  // namespace

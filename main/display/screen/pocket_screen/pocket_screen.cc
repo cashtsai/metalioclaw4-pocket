@@ -12,6 +12,7 @@
 #include "esp_lv_adapter.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "application.h"
@@ -21,6 +22,7 @@
 #include "bluetooth_screen/bluetooth_screen.h"
 #include "board.h"
 #include "camera_screen/camera_screen.h"
+#include "display_sleep.h"
 #include "esp_app_desc.h"
 #include "font_awesome.h"
 #include "home_screen/home_screen.h"
@@ -423,6 +425,14 @@ void MarkSync(bool ok) {
     if (ok) s_last_sync_us = esp_timer_get_time();
 }
 
+// SSE 差分後的視圖重建(LVGL task 上下文;lv_async_call 排進來)
+void RosterRebuildAsync(void*) {
+    if (!ScreenAlive()) return;
+    if (s_qr_overlay != nullptr) return;  // 掃碼中別把 overlay 砍了
+    if (s_view == kViewDashboard) BuildBody();
+    else if (s_view == kViewSessions) RebuildSessionList();
+}
+
 // roster SSE 差分(SSE task 上下文呼叫;這裡自己拿 LVGL 鎖)。
 // first_full = 連線首包全量 → 整組替換。
 void ApplyRosterDiff(const std::vector<pocket::SessionInfo>& upserted,
@@ -446,8 +456,10 @@ void ApplyRosterDiff(const std::vector<pocket::SessionInfo>& upserted,
             }
         }
         MarkSync(true);
-        if (s_view == kViewDashboard) BuildBody();
-        else if (s_view == kViewSessions) RebuildSessionList();
+        // 不在 12KB 的 SSE 棧上直接蓋整個儀表板(NVS+主題+幾十個物件,
+        // 棧金絲雀會炸);排到 LVGL task(16KB+)再重建。此處持鎖,插
+        // async timer 安全。
+        lv_async_call(RosterRebuildAsync, nullptr);
     }
     esp_lv_adapter_unlock();
 }
@@ -477,7 +489,9 @@ void RefreshDashboardTask(void* arg) {
                 s_usage = u;
                 s_usage_ts_us = esp_timer_get_time();
             }
-            BuildBody();  // 儀表板整卡重繪(資料量小,直接重建)
+            if (s_qr_overlay == nullptr) {
+                BuildBody();  // 儀表板整卡重繪(資料量小,直接重建)
+            }
         }
         esp_lv_adapter_unlock();
     }
@@ -550,22 +564,39 @@ void RefreshRosterTask(void* arg) {
 
 void RefreshCardsTask(void* arg) {
     auto info = pocket::Load();
-    auto r = pocket::GetCards(info.host, info.token, s_detail_id, 8);
+    // s_detail_id 由 LVGL 事件執行緒改寫:拿鎖拷一份快照,避免讀到
+    // 重指派中被釋放的緩衝(UAF)。
+    std::string detail_id;
+    if (esp_lv_adapter_lock(-1) == ESP_OK) {
+        detail_id = s_detail_id;
+        esp_lv_adapter_unlock();
+    }
+    if (detail_id.empty()) {
+        FinishRefresh(arg);
+        vTaskDelete(nullptr);
+        return;
+    }
+    auto r = pocket::GetCards(info.host, info.token, detail_id, 8);
     // 正在看 = 已讀:回報已讀游標(任一裝置讀過即全讀;30s 節流)。
     if (r.ok) {
+        // 最多 2 個本任務實例並行:已讀節流狀態要互斥。
+        static SemaphoreHandle_t s_read_mtx = xSemaphoreCreateMutex();
         static std::string s_read_session;
         static int64_t s_read_at_us = 0;
         time_t now = time(nullptr);
         struct tm tmv;
         localtime_r(&now, &tmv);
         if (tmv.tm_year + 1900 >= 2025 &&
-            (s_read_session != s_detail_id ||
-             esp_timer_get_time() - s_read_at_us > 30LL * 1000 * 1000)) {
-            std::string dev = info.device_id.empty() ? "claw4" : info.device_id;
-            pocket::PostRead(info.host, info.token, s_detail_id, dev,
-                             static_cast<double>(now));
-            s_read_session = s_detail_id;
-            s_read_at_us = esp_timer_get_time();
+            xSemaphoreTake(s_read_mtx, pdMS_TO_TICKS(2000)) == pdTRUE) {
+            if (s_read_session != detail_id ||
+                esp_timer_get_time() - s_read_at_us > 30LL * 1000 * 1000) {
+                std::string dev = info.device_id.empty() ? "claw4" : info.device_id;
+                pocket::PostRead(info.host, info.token, detail_id, dev,
+                                 static_cast<double>(now));
+                s_read_session = detail_id;
+                s_read_at_us = esp_timer_get_time();
+            }
+            xSemaphoreGive(s_read_mtx);
         }
     }
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
@@ -632,6 +663,22 @@ void OnRefreshClicked(lv_event_t*) { ForceRefresh(); }
 void OnStatusClicked(lv_event_t*) { ForceRefresh(); }  // 錯誤留痕 → 點一下重試
 void PollTimerCb(lv_timer_t*) {
     if (!pocket::IsPaired()) return;
+    // 橋斷線退避:死主機秒回失敗時,每一拍都重做 TLS 握手會把內部
+    // RAM 吃光(LV_ASSERT_MALLOC 直接 abort → 開機循環)。失敗後以
+    // 2^n 拍跳過,最長每 8 拍試一次;一恢復就歸零。
+    static uint8_t skip_left = 0;
+    static uint8_t backoff = 0;
+    if (s_bridge_ok) {
+        skip_left = 0;
+        backoff = 0;
+    } else {
+        if (skip_left > 0) {
+            --skip_left;
+            return;
+        }
+        if (backoff < 3) ++backoff;
+        skip_left = (1 << backoff) - 1;  // 1,3,7 拍
+    }
     StartRefresh();
 }
 
@@ -718,7 +765,12 @@ void SendInputTask(void*) {
     auto info = pocket::Load();
     bool queued = false;
     std::string err;
-    int st = pocket::SendInput(info.host, info.token, s_detail_id, s_input_content, &queued, &err);
+    std::string detail_id;
+    if (esp_lv_adapter_lock(-1) == ESP_OK) {
+        detail_id = s_detail_id;  // 鎖下快照,避免 LVGL 執行緒重指派時 UAF
+        esp_lv_adapter_unlock();
+    }
+    int st = pocket::SendInput(info.host, info.token, detail_id, s_input_content, &queued, &err);
     if (st == 200) PostStatus(queued ? "已排隊(對方忙)" : "已送出 ✓", pocket::T().success);
     else PostStatus("送出失敗:" + err, pocket::T().danger);
     s_action_busy = false;
@@ -743,7 +795,12 @@ void StartSendInput(const std::string& content) {
 void InterruptTask(void*) {
     auto info = pocket::Load();
     std::string err;
-    int st = pocket::InterruptSession(info.host, info.token, s_detail_id, &err);
+    std::string detail_id;
+    if (esp_lv_adapter_lock(-1) == ESP_OK) {
+        detail_id = s_detail_id;  // 鎖下快照,避免 LVGL 執行緒重指派時 UAF
+        esp_lv_adapter_unlock();
+    }
+    int st = pocket::InterruptSession(info.host, info.token, detail_id, &err);
     if (st == 200) PostStatus("已喊停 ✓", pocket::T().success);
     else if (st == 409) PostStatus("它現在沒有在跑的回合", pocket::T().muted);
     else PostStatus("喊停失敗:" + err, pocket::T().danger);
@@ -847,7 +904,12 @@ void VoiceWorkerTask(void*) {
     auto info = pocket::Load();
     bool queued = false;
     std::string err, transcript;
-    int st = pocket::SendVoiceInput(info.host, info.token, s_detail_id, buf, written,
+    std::string detail_id;
+    if (esp_lv_adapter_lock(-1) == ESP_OK) {
+        detail_id = s_detail_id;  // 鎖下快照,避免 LVGL 執行緒重指派時 UAF
+        esp_lv_adapter_unlock();
+    }
+    int st = pocket::SendVoiceInput(info.host, info.token, detail_id, buf, written,
                                     &queued, &err, &transcript);
     heap_caps_free(buf);
     if (st == 200) {
@@ -1139,7 +1201,7 @@ void BuildDashboard(lv_obj_t* body) {
     lv_obj_t* hs = MakeLabel(hero, hbuf, &font_puhui_30_4, hcolor);
     lv_obj_align(hs, LV_ALIGN_TOP_LEFT, 2, 0);
     lv_label_set_long_mode(hs, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(hs, 570);
+    lv_obj_set_width(hs, 520);  // 右側讓位給掃碼+齒輪兩顆圓鈕
     s_dash_clock = MakeLabel(hero, "--:--", &font_puhui_20_4, t.muted);
     lv_obj_align(s_dash_clock, LV_ALIGN_BOTTOM_LEFT, 2, 0);
     // 齒輪 → 設定(設定入口收進 hero 右側)
@@ -1157,6 +1219,21 @@ void BuildDashboard(lv_obj_t* body) {
     lv_obj_set_style_text_color(gear_lbl, lv_color_hex(t.muted), LV_PART_MAIN);
     lv_obj_center(gear_lbl);
     lv_obj_add_event_cb(gear, OnGoSettings, LV_EVENT_CLICKED, nullptr);
+    // 相機 → 掃配對 QR(常駐:橋搬家/換 token 直接掃新碼覆蓋,不用先解除配對)
+    lv_obj_t* scan = lv_button_create(hero);
+    lv_obj_set_size(scan, 56, 56);
+    lv_obj_align(scan, LV_ALIGN_RIGHT_MID, -68, 0);
+    lv_obj_set_style_bg_color(scan, lv_color_hex(t.raised), LV_PART_MAIN);
+    lv_obj_set_style_radius(scan, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(scan, 0, LV_PART_MAIN);
+    lv_obj_set_style_border_color(scan, lv_color_hex(t.border), LV_PART_MAIN);
+    lv_obj_set_style_border_width(scan, 1, LV_PART_MAIN);
+    lv_obj_t* scan_lbl = lv_label_create(scan);
+    lv_label_set_text(scan_lbl, FONT_AWESOME_CAMERA);
+    lv_obj_set_style_text_font(scan_lbl, &font_awesome_20_4, LV_PART_MAIN);
+    lv_obj_set_style_text_color(scan_lbl, lv_color_hex(t.muted), LV_PART_MAIN);
+    lv_obj_center(scan_lbl);
+    lv_obj_add_event_cb(scan, OnScanClicked, LV_EVENT_CLICKED, nullptr);
 
     // 2) 核准警示卡(固定位置,靠顏色切換;CIS:紅是訊號不是地毯)
     lv_obj_t* appr = MakeCard(col, 688);
@@ -2051,6 +2128,8 @@ void StatusBarTick(lv_timer_t*) {
                                   LV_PART_MAIN);
     }
     // 閒置調光:3 分鐘沒碰 → 12%;一碰(或哨兵 RestoreBrightness)就還原
+    // 熄屏休眠中不插手(否則 3 分鐘後把背光從 0 調回 12%,黑幕漏光)
+    if (DisplaySleep_IsAsleep()) return;
     uint32_t idle_ms = lv_display_get_inactive_time(nullptr);
     auto* backlight = Board::GetInstance().GetBacklight();
     if (backlight != nullptr) {

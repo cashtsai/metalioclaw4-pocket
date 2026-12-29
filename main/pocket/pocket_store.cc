@@ -21,6 +21,13 @@ PairingInfo Load() {
     info.token = s.GetString("token");
     info.device_id = s.GetString("device_id");
     info.host = s.GetString("host");
+    // ticket #98 去個人化:connect.pocketone.app 已從 tunnel 下線,
+    // 舊配對一次性遷移到個人網域(同一台橋,token 不變)。
+    if (info.host.find("connect.pocketone.app") != std::string::npos) {
+        info.host = kDefaultHost;
+        Settings w("pocket", true);
+        w.SetString("host", info.host);
+    }
     return info;
 }
 
