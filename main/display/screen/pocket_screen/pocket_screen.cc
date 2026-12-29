@@ -87,6 +87,8 @@ struct DashTileH {
 struct DashHandles {
     lv_obj_t* hero_lbl = nullptr;
     lv_obj_t* appr_badge_cnt = nullptr;  // 琥珀徽章數字(variant 1 才有)
+    lv_obj_t* appr_dot = nullptr;        // variant 0 的狀態點
+    lv_obj_t* appr_msg = nullptr;        // variant 0 的訊息字
     int appr_variant = -9;               // 1 = pending>0 版型,0 = 無待審版型
     DashTileH tiles[4];
     int tile_n = 0;
@@ -695,6 +697,7 @@ void ApplyRosterDiff(const std::vector<pocket::SessionInfo>& upserted,
             }
         }
         MarkSync(true);
+        s_snap_in_use = false;  // 活 roster 到了,快照退場(空名單=真的空)
         // 正在看的 session 有新事件 → 立刻抓接力卡(不等輪詢)
         if (s_view == kViewDetail && !s_detail_id.empty()) {
             for (const auto& up : upserted) {
@@ -709,11 +712,14 @@ void ApplyRosterDiff(const std::vector<pocket::SessionInfo>& upserted,
     esp_lv_adapter_unlock();
 }
 
-// 把目前儀表板狀態打包存成快照(開機首屏用;store 內部節流)
+// 把目前儀表板狀態打包存成快照(開機首屏用;store 內部節流)。
+// 取數一律在 LVGL 鎖內:s_sessions/s_usage 會被 SSE task 與其他
+// worker 在鎖內改,裸讀 vector 正好撞上 SSE 首包全量替換 → UAF。
 void SaveDashSnapshot() {
     pocket::DashSnapshot snap;
     snap.epoch = static_cast<int64_t>(time(nullptr));
     if (snap.epoch < 1700000000) snap.epoch = 0;  // SNTP 還沒對到就不記時間
+    if (esp_lv_adapter_lock(-1) != ESP_OK) return;
     snap.pending_total = s_pending_total;
     for (const auto& prov : pocket::TileProviders()) {
         ProvCounts c = CountProv(prov.c_str());
@@ -735,7 +741,8 @@ void SaveDashSnapshot() {
     }
     snap.tb_valid = pocket::TaskboardCache(&snap.tb_q, &snap.tb_r,
                                            &snap.tb_s, &snap.tb_d);
-    pocket::SaveSnapshot(snap);
+    esp_lv_adapter_unlock();
+    pocket::SaveSnapshot(snap);  // NVS 寫鎖外(flash 行程別佔 UI 鎖)
 }
 
 // 儀表板刷新:漸進上屏——核准先畫,roster 再畫,額度最後補一格。
@@ -774,7 +781,9 @@ void RefreshDashboardTask(void* arg) {
             if (RefreshGenCurrent(arg) && ScreenAlive() && s_view == kViewDashboard) {
                 if (r.ok) {
                     s_sessions = std::move(r.items);
-                    MarkSync(a.ok && r.ok);
+                    s_snap_in_use = false;  // 活 roster 到了,快照退場
+                    MarkSync(true);  // roster 成功=橋是通的(審查 CONFIRMED:
+                                     // 不能因核准那發失敗就整個標斷線)
                 } else {
                     MarkSync(false);
                 }
@@ -1615,6 +1624,8 @@ void BuildDashboard(lv_obj_t* body) {
                                   &font_puhui_20_4, t.muted);
         lv_obj_align(msg, LV_ALIGN_LEFT_MID, 26, 0);
         lv_obj_set_height(appr, 64);
+        s_dash.appr_dot = dot;
+        s_dash.appr_msg = msg;
     }
 
     // 3) provider 磚(iOS 儀表板同款:雙欄、品牌淡色底、狀態大字 + 計數)
@@ -1748,6 +1759,17 @@ bool UpdateDashboardInPlace() {
     if (s_dash.appr_badge_cnt != nullptr && s_pending_total > 0) {
         lv_label_set_text(s_dash.appr_badge_cnt,
                           std::to_string(s_pending_total).c_str());
+    }
+    // variant 0:「更新中…」→「目前無待審核」要能原地轉正(審查 CONFIRMED)
+    if (s_dash.appr_variant == 0 && s_dash.appr_msg != nullptr) {
+        const bool known = s_pending_total == 0 && DashHasData();
+        lv_label_set_text(s_dash.appr_msg,
+                          known ? "目前無待審核" : "待審核 更新中…");
+        if (s_dash.appr_dot != nullptr) {
+            lv_obj_set_style_bg_color(
+                s_dash.appr_dot, lv_color_hex(known ? t.success : t.faint),
+                LV_PART_MAIN);
+        }
     }
 
     for (int i = 0; i < s_dash.tile_n; ++i) {
@@ -2619,8 +2641,10 @@ void BuildBody() {
         case kViewBluetooth: BuildBluetoothView(s_body); break;
         case kViewDiag: BuildDiagView(s_body); break;
     }
-    // 輪詢改在視圖進場時武裝(DoSwitchView/Create):資料刷新用原地更新
-    // 不再經過這裡,舊的「每次重建重置輪詢相位」漂移因此消失。
+    // BuildBody 開頭 StopPollTimer 清掉了輪詢:這裡必須重新武裝,否則
+    // UpdateDashboard 的結構重建 fallback(審核卡版型翻轉等)會把輪詢
+    // 永久殺死(審查 CONFIRMED)。相位漂移比「再也不更新」便宜。
+    ArmPollTimer(15000);
 }
 
 void OnSwipeBack() {
