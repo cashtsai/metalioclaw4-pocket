@@ -4,7 +4,7 @@
   <img src="images/product.jpg" alt="Metalio Claw4" width="720"/>
 </p>
 
-**中文** | [English](README.md)
+**中文** | [English](HARDWARE.md) · 原廠硬體文件——本 repo 的 Pocket 韌體說明見 [README.md](README.md)
 
 **快速链接**
 
